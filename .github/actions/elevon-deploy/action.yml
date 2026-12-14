@@ -10,7 +10,7 @@ runs:
   using: composite
   steps:
     - name: Set up Elevon
-      uses: hesychia-dev/setup-elevon@v1
+      uses: ccxlv/setup-elevon@v1
 
     - name: Deploy
       shell: bash

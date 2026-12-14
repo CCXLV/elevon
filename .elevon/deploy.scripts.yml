@@ -1,5 +1,5 @@
 name: elevon-scripts
-image: hesychia-dev/elevon-scripts
+image: ccxlv/elevon-scripts
 
 keep_releases: 1
 

@@ -37,7 +37,7 @@ revoke it without rotating your laptop key.
 ## Workflow
 
 Install the CLI with
-[`hesychia-dev/setup-elevon`](https://github.com/hesychia-dev/setup-elevon),
+[`ccxlv/setup-elevon`](https://github.com/ccxlv/setup-elevon),
 then deploy:
 
 ```yaml
@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Set up Elevon
-        uses: hesychia-dev/setup-elevon@v1
+        uses: ccxlv/setup-elevon@v1
 
       - name: Deploy
         env:
@@ -67,7 +67,7 @@ jobs:
 Pin a CLI version when you want reproducible installs:
 
 ```yaml
-- uses: hesychia-dev/setup-elevon@v1
+- uses: ccxlv/setup-elevon@v1
   with:
     version: 1.2.3
 ```
