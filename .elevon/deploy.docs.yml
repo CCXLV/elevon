@@ -1,5 +1,5 @@
 name: elevon-docs
-image: hesychia-dev/elevon-docs
+image: ccxlv/elevon-docs
 
 keep_releases: 1
 

@@ -3,7 +3,7 @@ set -euo pipefail
 
 VERSION="${1:-latest}"
 
-REPO_PATH="hesychia-dev/elevon"
+REPO_PATH="ccxlv/elevon"
 
 CRATE_NAME="elevon-agent"
 BIN_NAME="elevon-agent"
