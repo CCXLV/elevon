@@ -17,25 +17,3 @@ pub fn hash(raw_token: &str) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>()
 }
-
-pub struct IssuedToken {
-    pub raw: String,
-    pub hash: String,
-}
-
-pub fn issue() -> IssuedToken {
-    let raw = opaque();
-    let hash = hash(&raw);
-
-    IssuedToken { raw, hash }
-}
-
-pub fn access_key() -> String {
-    let opaque_key = opaque();
-    format!("elevon_ak_{}", opaque_key)
-}
-
-pub fn agent_key() -> String {
-    let opaque_key = opaque();
-    format!("elevon_ag_{}", opaque_key)
-}
