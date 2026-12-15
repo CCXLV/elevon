@@ -221,7 +221,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use elevon_config::ElevonConfig;
-    use elevon_contracts::deploy::{AppRole, config::AppRoutingConfig};
+    use elevon_contracts::deploy::{
+        AppRole, AppRoutingConfigPayload,
+        config::{AppRoutingConfig, StaticRoutingConfig},
+    };
 
     use super::*;
 
@@ -368,7 +371,10 @@ mod tests {
             payload.apps[0].routing.as_ref().unwrap().domain,
             "example.com"
         );
-        // assert_eq!(payload.apps[0].routing.as_ref().unwrap().port, Some(3000));
+        assert!(matches!(
+            payload.apps[0].routing.as_ref().unwrap().config,
+            AppRoutingConfigPayload::Server(expected_port) if expected_port == 3000
+        ));
         assert!(payload.apps[1].routing.is_none());
 
         unsafe {
@@ -379,40 +385,42 @@ mod tests {
                 "$ELEVON_TEST_ROUTING_PORT".to_string(),
             ));
         let web = config.get_selected_apps(&["web".to_string()])?;
-        let _payload = prepare_apps_deploy_payload(
+        let payload = prepare_apps_deploy_payload(
             &config,
             &registry,
             web,
             "templates/config.yml",
             &config.build,
         )?;
-        // assert_eq!(payload.apps[0].routing.as_ref().unwrap().port, Some(4321));
+
+        assert!(matches!(
+            payload.apps[0].routing.as_ref().unwrap().config,
+            AppRoutingConfigPayload::Server(expected_port) if expected_port == 4321
+        ));
+
         unsafe {
             std::env::remove_var("ELEVON_TEST_ROUTING_PORT");
         }
 
-        // config.routing.as_mut().unwrap().static_files =
-        //     Some(elevon_contracts::deploy::config::StaticConfig {
-        //         directory: "/public".to_string(),
-        //         index: "index.html".to_string(),
-        //     });
-        // config.routing.as_mut().unwrap().port = None;
-        // let web = config.get_selected_apps(&["web".to_string()])?;
-        // let payload = prepare_apps_deploy_payload(
-        //     &config,
-        //     &registry,
-        //     web,
-        //     "templates/config.yml",
-        //     &config.build,
-        // )?;
-        // assert!(
-        //     payload.apps[0]
-        //         .routing
-        //         .as_ref()
-        //         .unwrap()
-        //         .static_files
-        //         .is_some()
-        // );
+        config.routing.as_mut().unwrap().static_config = Some(StaticRoutingConfig {
+            directory: "/public".to_string(),
+            index: "index.html".to_string(),
+        });
+        config.routing.as_mut().unwrap().port = None;
+        let web = config.get_selected_apps(&["web".to_string()])?;
+        let payload = prepare_apps_deploy_payload(
+            &config,
+            &registry,
+            web,
+            "templates/config.yml",
+            &config.build,
+        )?;
+
+        assert!(matches!(
+            payload.apps[0].routing.as_ref().unwrap().config,
+            AppRoutingConfigPayload::Static(_)
+        ));
+
         Ok(())
     }
 
