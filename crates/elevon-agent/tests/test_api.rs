@@ -1,5 +1,7 @@
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
+use std::{collections::HashMap, sync::Arc};
 
+use bollard::{Docker, query_parameters::ListContainersOptionsBuilder};
 use elevon_agent::{
     api::{
         db::{AgentDb, models::AuthKey},
@@ -9,83 +11,26 @@ use elevon_agent::{
     config::Config,
     env::ElevonEnv,
 };
+use elevon_config::ElevonConfig;
+use elevon_contracts::deploy::config::AppHealthCheckConfig;
 use elevon_contracts::deploy::{
-    AppDeployPayload, AppPayload, AppRoutingConfigPayload, AppRoutingPayload, AppRuntimeOptions,
-    config::AppHealthCheckConfig,
+    AppDeployPayload, AppPayload, AppRoutingConfigPayload, AppRoutingPayload, log_stream_events,
 };
-use http::header::AUTHORIZATION;
+use http::{HeaderMap, header::AUTHORIZATION};
 
 const API_BASE_URL: &'static str = "http://127.0.0.1";
 const API_PORT: u16 = 3333;
 
 async fn create_auth_key() -> String {
     let db = AgentDb::new(None).await.unwrap();
-    let auth_key = AuthKey::create_key(&mut db.get(), "test").await.unwrap();
-
-    auth_key
+    AuthKey::create_key(&mut db.get(), "test").await.unwrap()
 }
 
-async fn resolve_headers() -> reqwest::header::HeaderMap {
+async fn resolve_headers() -> HeaderMap {
     let auth_key = create_auth_key().await;
-    let mut headers = reqwest::header::HeaderMap::new();
-
-    headers.insert(AUTHORIZATION, auth_key.parse().unwrap());
-
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, format!("Bearer {auth_key}").parse().unwrap());
     headers
-}
-
-fn deployment_data() -> AppDeployPayload {
-    AppDeployPayload {
-        apps: vec![AppPayload {
-            image_ref: "".to_string(),
-            project: "test".to_string(),
-            name: "test-app".to_string(),
-            keep_releases: 1,
-            role: elevon_contracts::deploy::AppRole::Web,
-            routing: Some(AppRoutingPayload {
-                domain: "test.com".to_string(),
-                path_prefix: None,
-                tls: None,
-                config: AppRoutingConfigPayload::Server(8000),
-            }),
-            ..Default::default()
-        }],
-    }
-}
-
-#[tokio::test]
-#[cfg(feature = "heavy_tests")]
-async fn test_api() {
-    use elevon_config::ElevonConfig;
-    use elevon_contracts::deploy::log_stream_events;
-
-    let config = Config::from_file("./tests/config_test_1.yml".to_owned()).unwrap();
-    ElevonEnv::setup(config).unwrap();
-
-    let env = ElevonEnv::load().unwrap();
-
-    let server =
-        tokio::spawn(async move { run_api_server(ApiArgs { port: API_PORT }, &env).await });
-
-    check_server_health().await;
-
-    let request_headers = resolve_headers().await;
-
-    let client = reqwest::Client::new();
-
-    let res = client
-        .post(format!("{API_BASE_URL}:{API_PORT}/deploy"))
-        .headers(request_headers)
-        .json(&deployment_data())
-        .send()
-        .await
-        .unwrap();
-
-    let stream = res.bytes_stream();
-    let result = log_stream_events(stream).await.unwrap();
-
-    server.abort();
-    let _ = server.await;
 }
 
 async fn check_server_health() {
@@ -101,4 +46,94 @@ async fn check_server_health() {
     })
     .await
     .expect("API did not become ready");
+}
+
+async fn check_running_container(docker: &Docker, app_name: &str) {
+    let filters = HashMap::from([("name", vec![app_name])]);
+    let options = ListContainersOptionsBuilder::new()
+        .filters(&filters)
+        .build();
+
+    let containers = docker.list_containers(Some(options)).await.unwrap();
+    assert!(!containers.is_empty(), "container is not running");
+}
+
+#[tokio::test]
+#[cfg(feature = "heavy_tests")]
+async fn test_api() {
+    elevon_http::init_cli_logging(false);
+
+    // TODO: Use a tempdir instead of `./devroot`
+    let config = Config::from_file("./tests/config_test_1.yml".to_owned()).unwrap();
+    ElevonEnv::setup(config).unwrap();
+
+    let env = Arc::new(ElevonEnv::load().unwrap());
+    let server_env = Arc::clone(&env);
+
+    let server =
+        tokio::spawn(async move { run_api_server(ApiArgs { port: API_PORT }, &server_env).await });
+
+    let mut proxy = tokio::process::Command::new(env!("CARGO_BIN_EXE_elevon-agent"))
+        .arg("proxy")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let docker = Docker::connect_with_defaults().unwrap();
+
+    check_server_health().await;
+
+    let request_headers = resolve_headers().await;
+    let client = reqwest::Client::new();
+
+    send_deployment(&client, &request_headers, &docker).await;
+
+    proxy.kill().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+async fn send_deployment(client: &reqwest::Client, request_headers: &HeaderMap, docker: &Docker) {
+    let payload = AppDeployPayload {
+        apps: vec![AppPayload {
+            image_ref: "ghcr.io/ccxlv/elevon-test:8c692fbb6c22".to_string(),
+            project: "test".to_string(),
+            name: "test-app".to_string(),
+            keep_releases: 1,
+            role: elevon_contracts::deploy::AppRole::Web,
+            routing: Some(AppRoutingPayload {
+                domain: "test.com".to_string(),
+                path_prefix: None,
+                tls: None,
+                config: AppRoutingConfigPayload::Server(8000),
+            }),
+            healthcheck: AppHealthCheckConfig {
+                path: Some("/".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+    };
+
+    let res = client
+        .post(format!("{API_BASE_URL}:{API_PORT}/deploy"))
+        .headers(request_headers.clone())
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+
+    let stream = res.bytes_stream();
+    log_stream_events(stream).await.expect("deployment failed");
+
+    check_running_container(docker, "test-app-").await;
+
+    let server_res = client
+        .get(&format!("{API_BASE_URL}:6188/"))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert!(server_res.status().is_success());
 }
