@@ -86,6 +86,8 @@ async fn test_api() {
     let server =
         tokio::spawn(async move { run_api_server(ApiArgs { port: API_PORT }, &server_env).await });
 
+    check_server_health().await;
+
     let mut proxy = tokio::process::Command::new(env!("CARGO_BIN_EXE_elevon-agent"))
         .arg("proxy")
         .kill_on_drop(true)
@@ -93,9 +95,6 @@ async fn test_api() {
         .unwrap();
 
     let docker = Docker::connect_with_defaults().unwrap();
-
-    check_server_health().await;
-
     let request_headers = resolve_headers().await;
     let client = reqwest::Client::new();
 
@@ -121,7 +120,7 @@ async fn send_deployment(client: &reqwest::Client, request_headers: &HeaderMap, 
                 config: AppRoutingConfigPayload::Server(8000),
             }),
             healthcheck: AppHealthCheckConfig {
-                path: Some("/".to_string()),
+                path: Some("/api".to_string()),
                 ..Default::default()
             },
             ..Default::default()
