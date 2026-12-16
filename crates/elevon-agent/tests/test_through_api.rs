@@ -338,7 +338,7 @@ async fn test_rollback(props: &TestDeploymentProps) {
         .await
         .unwrap();
 
-    assert!(res.status().is_client_error());
+    assert_eq!(res.status(), 404);
 
     let res = props
         .client
@@ -395,7 +395,7 @@ async fn test_rollback(props: &TestDeploymentProps) {
         .await
         .unwrap();
 
-    assert!(res.status().is_client_error());
+    assert_eq!(res.status(), 404);
 
     let res = props
         .client
