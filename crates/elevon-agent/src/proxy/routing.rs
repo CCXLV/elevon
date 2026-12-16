@@ -165,11 +165,8 @@ impl ProxyRegistry {
         guard
             .iter()
             .filter_map(|(deployment_id, app)| {
-                let Some(drained_started_at) = app.runtime.drain_started_at() else {
-                    return None;
-                };
-
-                let past_grace = drained_started_at.elapsed() >= grace_period;
+                let drain_started_at = app.runtime.drain_started_at()?;
+                let past_grace = drain_started_at.elapsed() >= grace_period;
 
                 if app.runtime.get_inflight_count() == 0 || past_grace {
                     return Some(deployment_id.to_owned());

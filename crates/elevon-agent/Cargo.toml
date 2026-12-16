@@ -4,6 +4,9 @@ version = "0.3.2"
 edition = "2024"
 default-run = "elevon-agent"
 
+[features]
+heavy_tests = []
+
 [dependencies]
 http = "1.5.0"
 mime_guess = "2.0.5"
@@ -39,3 +42,6 @@ elevon-config.workspace = true
 elevon-contracts.workspace = true
 elevon-fs = { workspace = true, features = ["agent"] }
 elevon-http.workspace = true
+
+[dev-dependencies]
+elevon-deploy.workspace = true

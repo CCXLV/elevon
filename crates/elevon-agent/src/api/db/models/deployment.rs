@@ -245,7 +245,7 @@ impl AppRoutingConfigTrait for DeploymentRoutingConfig {
 
     fn port(&self) -> Option<u16> {
         match self {
-            Self::ServerRouting(server_routing) => Some(server_routing.exposed_port.clone()),
+            Self::ServerRouting(server_routing) => Some(server_routing.exposed_port),
             Self::StaticRouting(_) => None,
         }
     }

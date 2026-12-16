@@ -48,10 +48,10 @@ impl BackendRuntime {
     }
 
     pub fn mark_as_draining(&self) {
-        if let Ok(mut guard) = self.drain_started_at.lock() {
-            if guard.is_none() {
-                *guard = Some(Instant::now());
-            }
+        if let Ok(mut guard) = self.drain_started_at.lock()
+            && guard.is_none()
+        {
+            *guard = Some(Instant::now());
         }
     }
 

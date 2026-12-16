@@ -1290,6 +1290,7 @@ dependencies = [
  "clap",
  "elevon-config",
  "elevon-contracts",
+ "elevon-deploy",
  "elevon-fs",
  "elevon-http",
  "futures-util",
