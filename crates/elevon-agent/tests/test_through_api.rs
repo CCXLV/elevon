@@ -15,7 +15,8 @@ use elevon_agent::{
 use elevon_config::ElevonConfig;
 use elevon_contracts::deploy::config::AppHealthCheckConfig;
 use elevon_contracts::deploy::{
-    AppDeployPayload, AppPayload, AppRoutingConfigPayload, AppRoutingPayload, log_stream_events,
+    AppDeployPayload, AppPayload, AppRollback, AppRollbackPayload, AppRoutingConfigPayload,
+    AppRoutingPayload, log_stream_events,
 };
 use elevon_deploy::image::util::{get_build_context, image_reference};
 use elevon_deploy::util::get_image_tag;
@@ -25,6 +26,8 @@ const API_BASE_URL: &'static str = "http://127.0.0.1";
 const API_PORT: u16 = 3333;
 
 const TEST_APP_NAME: &'static str = "test-app";
+const DEPLOYMENT_PREFIX: &'static str = "first";
+const SECOND_DEPLOYMENT_PREFIX: &'static str = "v2/first";
 
 async fn create_auth_key() -> String {
     let db = AgentDb::new(None).await.unwrap();
@@ -71,6 +74,16 @@ fn container_list_options() -> ListContainersOptions {
         .build()
 }
 
+fn registry_vars() -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+
+    vars.insert("REGISTRY_SERVER".to_owned(), "localhost:5000".to_owned());
+    vars.insert("REGISTRY_USERNAME".to_owned(), "test".to_owned());
+    vars.insert("REGISTRY_PASSWORD".to_owned(), "test".to_owned());
+
+    vars
+}
+
 struct TestDeploymentProps {
     docker: bollard::Docker,
     client: reqwest::Client,
@@ -79,7 +92,7 @@ struct TestDeploymentProps {
 
 #[tokio::test]
 #[cfg(feature = "heavy_tests")]
-async fn test_api() {
+async fn test_through_api() {
     elevon_http::init_cli_logging(false);
 
     // TODO: Use a tempdir instead of `./devroot`
@@ -114,6 +127,7 @@ async fn test_api() {
     test_redeployment(&deployment_props).await;
     test_second_app_deployment(&deployment_props).await;
     test_second_redeployment(&deployment_props).await;
+    test_rollback(&deployment_props).await;
 
     proxy.kill().await.unwrap();
     server.abort();
@@ -138,6 +152,7 @@ fn test_app(app_suffix: &str) -> AppDeployPayload {
                 path: Some("/api".to_string()),
                 ..Default::default()
             },
+            vars: registry_vars(),
             ..Default::default()
         }],
     }
@@ -223,8 +238,6 @@ async fn test_redeployment(props: &TestDeploymentProps) {
 }
 
 async fn test_second_app_deployment(props: &TestDeploymentProps) {
-    const PATH_PREFIX: &'static str = "first";
-
     let payload = AppDeployPayload {
         apps: vec![AppPayload {
             image_ref: image_tag(),
@@ -234,7 +247,7 @@ async fn test_second_app_deployment(props: &TestDeploymentProps) {
             role: elevon_contracts::deploy::AppRole::Web,
             routing: Some(AppRoutingPayload {
                 domain: "test.com".to_string(),
-                path_prefix: Some(PATH_PREFIX.to_string()),
+                path_prefix: Some(DEPLOYMENT_PREFIX.to_string()),
                 tls: None,
                 config: AppRoutingConfigPayload::Server(8000),
             }),
@@ -242,6 +255,7 @@ async fn test_second_app_deployment(props: &TestDeploymentProps) {
                 path: Some("/api".to_string()),
                 ..Default::default()
             },
+            vars: registry_vars(),
             ..Default::default()
         }],
     };
@@ -268,7 +282,7 @@ async fn test_second_app_deployment(props: &TestDeploymentProps) {
 
     let res = props
         .client
-        .get(&format!("{API_BASE_URL}:6188/{PATH_PREFIX}/api"))
+        .get(&format!("{API_BASE_URL}:6188/{DEPLOYMENT_PREFIX}/api"))
         .header("Host", "test.com")
         .send()
         .await
@@ -278,8 +292,6 @@ async fn test_second_app_deployment(props: &TestDeploymentProps) {
 }
 
 async fn test_second_redeployment(props: &TestDeploymentProps) {
-    const PATH_PREFIX: &'static str = "v2/api";
-
     let payload = AppDeployPayload {
         apps: vec![AppPayload {
             image_ref: image_tag(),
@@ -289,7 +301,7 @@ async fn test_second_redeployment(props: &TestDeploymentProps) {
             role: elevon_contracts::deploy::AppRole::Web,
             routing: Some(AppRoutingPayload {
                 domain: "test.com".to_string(),
-                path_prefix: Some(PATH_PREFIX.to_string()),
+                path_prefix: Some(SECOND_DEPLOYMENT_PREFIX.to_string()),
                 tls: None,
                 config: AppRoutingConfigPayload::Server(8000),
             }),
@@ -297,6 +309,7 @@ async fn test_second_redeployment(props: &TestDeploymentProps) {
                 path: Some("/api".to_string()),
                 ..Default::default()
             },
+            vars: registry_vars(),
             ..Default::default()
         }],
     };
@@ -305,7 +318,88 @@ async fn test_second_redeployment(props: &TestDeploymentProps) {
 
     let res = props
         .client
-        .get(&format!("{API_BASE_URL}:6188/{PATH_PREFIX}/api"))
+        .get(&format!(
+            "{API_BASE_URL}:6188/{SECOND_DEPLOYMENT_PREFIX}/api"
+        ))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert!(res.status().is_success());
+}
+
+async fn test_rollback(props: &TestDeploymentProps) {
+    let res = props
+        .client
+        .get(&format!("{API_BASE_URL}:6188/{DEPLOYMENT_PREFIX}/api"))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert!(res.status().is_client_error());
+
+    let res = props
+        .client
+        .get(&format!(
+            "{API_BASE_URL}:6188/{SECOND_DEPLOYMENT_PREFIX}/api"
+        ))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert!(res.status().is_success());
+
+    let payload = AppRollbackPayload {
+        deployment_ids: vec![],
+        apps: vec![AppRollback {
+            project: "test".to_owned(),
+            name: format!("{TEST_APP_NAME}-2"),
+        }],
+    };
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let res = props
+                .client
+                .post(format!("{API_BASE_URL}:{API_PORT}/deploy/rollback"))
+                .headers(props.request_headers.clone())
+                .json(&payload)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+
+            match log_stream_events(res.bytes_stream()).await {
+                Ok(()) => break,
+                Err(err) if err.to_string() == "No previous deployment for 'test-app-2'" => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(err) => panic!("rollback failed: {err:#}"),
+            }
+        }
+    })
+    .await
+    .expect("previous deployment did not become available");
+
+    let res = props
+        .client
+        .get(&format!(
+            "{API_BASE_URL}:6188/{SECOND_DEPLOYMENT_PREFIX}/api"
+        ))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert!(res.status().is_client_error());
+
+    let res = props
+        .client
+        .get(&format!("{API_BASE_URL}:6188/{DEPLOYMENT_PREFIX}/api"))
         .header("Host", "test.com")
         .send()
         .await
