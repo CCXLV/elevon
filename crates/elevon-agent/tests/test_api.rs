@@ -38,7 +38,7 @@ async fn resolve_headers() -> HeaderMap {
 fn image_tag() -> String {
     use elevon_deploy::config::Config;
 
-    let path = "../../test/test_app/config.yml";
+    let path = "../../tests/test_app/config.yml";
     let config = Config::from_file(path).unwrap();
     let context = get_build_context(path, &config.build).unwrap();
     let tag = get_image_tag(&context).unwrap();
