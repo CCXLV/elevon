@@ -42,3 +42,6 @@ elevon-config.workspace = true
 elevon-contracts.workspace = true
 elevon-fs = { workspace = true, features = ["agent"] }
 elevon-http.workspace = true
+
+[dev-dependencies]
+elevon-deploy.workspace = true

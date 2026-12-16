@@ -16,6 +16,8 @@ use elevon_contracts::deploy::config::AppHealthCheckConfig;
 use elevon_contracts::deploy::{
     AppDeployPayload, AppPayload, AppRoutingConfigPayload, AppRoutingPayload, log_stream_events,
 };
+use elevon_deploy::image::util::{get_build_context, image_reference};
+use elevon_deploy::util::get_image_tag;
 use http::{HeaderMap, header::AUTHORIZATION};
 
 const API_BASE_URL: &'static str = "http://127.0.0.1";
@@ -31,6 +33,17 @@ async fn resolve_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, format!("Bearer {auth_key}").parse().unwrap());
     headers
+}
+
+fn image_tag() -> String {
+    use elevon_deploy::config::Config;
+
+    let path = "../../test/test_app/config.yml";
+    let config = Config::from_file(path).unwrap();
+    let context = get_build_context(path, &config.build).unwrap();
+    let tag = get_image_tag(&context).unwrap();
+
+    image_reference("localhost:5000", &config.image, &tag)
 }
 
 async fn check_server_health() {
@@ -96,7 +109,7 @@ async fn test_api() {
 async fn send_deployment(client: &reqwest::Client, request_headers: &HeaderMap, docker: &Docker) {
     let payload = AppDeployPayload {
         apps: vec![AppPayload {
-            image_ref: "ghcr.io/ccxlv/elevon-test:8c692fbb6c22".to_string(),
+            image_ref: image_tag(),
             project: "test".to_string(),
             name: "test-app".to_string(),
             keep_releases: 1,
