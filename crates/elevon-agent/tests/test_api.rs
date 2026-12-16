@@ -71,6 +71,12 @@ fn container_list_options() -> ListContainersOptions {
         .build()
 }
 
+struct TestDeploymentProps {
+    docker: bollard::Docker,
+    client: reqwest::Client,
+    request_headers: HeaderMap,
+}
+
 #[tokio::test]
 #[cfg(feature = "heavy_tests")]
 async fn test_api() {
@@ -98,9 +104,15 @@ async fn test_api() {
     let request_headers = resolve_headers().await;
     let client = reqwest::Client::new();
 
-    test_first_deployment(&client, &request_headers, &docker).await;
+    let deployment_props = TestDeploymentProps {
+        docker,
+        client,
+        request_headers,
+    };
 
-    test_redeployment(&client, &request_headers, &docker).await;
+    test_first_deployment(&deployment_props).await;
+    test_redeployment(&deployment_props).await;
+    test_second_app_deployment(&deployment_props).await;
 
     proxy.kill().await.unwrap();
     server.abort();
@@ -130,11 +142,16 @@ fn test_app(app_suffix: &str) -> AppDeployPayload {
     }
 }
 
-async fn deploy_app(client: &reqwest::Client, request_headers: &HeaderMap, app_suffix: &str) {
+async fn deploy_app(
+    client: &reqwest::Client,
+    request_headers: &HeaderMap,
+    app_suffix: &str,
+    custom_payload: Option<AppDeployPayload>,
+) {
     let res = client
         .post(format!("{API_BASE_URL}:{API_PORT}/deploy"))
         .headers(request_headers.clone())
-        .json(&test_app(app_suffix))
+        .json(&custom_payload.unwrap_or(test_app(app_suffix)))
         .send()
         .await
         .unwrap();
@@ -143,21 +160,19 @@ async fn deploy_app(client: &reqwest::Client, request_headers: &HeaderMap, app_s
     log_stream_events(stream).await.expect("deployment failed");
 }
 
-async fn test_first_deployment(
-    client: &reqwest::Client,
-    request_headers: &HeaderMap,
-    docker: &Docker,
-) {
-    deploy_app(client, request_headers, "1").await;
+async fn test_first_deployment(props: &TestDeploymentProps) {
+    deploy_app(&props.client, &props.request_headers, "1", None).await;
 
-    let containers = docker
+    let containers = props
+        .docker
         .list_containers(Some(container_list_options()))
         .await
         .unwrap();
 
     assert_eq!(containers.len(), 1);
 
-    let server_res = client
+    let server_res = props
+        .client
         .get(&format!("{API_BASE_URL}:6188/api"))
         .header("Host", "test.com")
         .send()
@@ -167,8 +182,9 @@ async fn test_first_deployment(
     assert!(server_res.status().is_success());
 }
 
-async fn test_redeployment(client: &reqwest::Client, request_headers: &HeaderMap, docker: &Docker) {
-    let before = docker
+async fn test_redeployment(props: &TestDeploymentProps) {
+    let before = props
+        .docker
         .list_containers(Some(container_list_options()))
         .await
         .unwrap();
@@ -176,11 +192,12 @@ async fn test_redeployment(client: &reqwest::Client, request_headers: &HeaderMap
     assert_eq!(before.len(), 1);
     let old_id = before[0].id.clone().expect("container ID missing");
 
-    deploy_app(client, request_headers, "1").await;
+    deploy_app(&props.client, &props.request_headers, "1", None).await;
 
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let running = docker
+            let running = props
+                .docker
                 .list_containers(Some(container_list_options()))
                 .await
                 .unwrap();
@@ -192,4 +209,69 @@ async fn test_redeployment(client: &reqwest::Client, request_headers: &HeaderMap
     })
     .await
     .expect("old container did not drain");
+
+    let server_res = props
+        .client
+        .get(&format!("{API_BASE_URL}:6188/api"))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert!(server_res.status().is_success());
+}
+
+async fn test_second_app_deployment(props: &TestDeploymentProps) {
+    const PATH_PREFIX: &'static str = "/test";
+
+    let payload = AppDeployPayload {
+        apps: vec![AppPayload {
+            image_ref: image_tag(),
+            project: "test".to_string(),
+            name: format!("{TEST_APP_NAME}-2"),
+            keep_releases: 1,
+            role: elevon_contracts::deploy::AppRole::Web,
+            routing: Some(AppRoutingPayload {
+                domain: "test.com".to_string(),
+                path_prefix: Some(PATH_PREFIX.to_string()),
+                tls: None,
+                config: AppRoutingConfigPayload::Server(8000),
+            }),
+            healthcheck: AppHealthCheckConfig {
+                path: Some("/api".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+    };
+
+    deploy_app(&props.client, &props.request_headers, "1", Some(payload)).await;
+
+    let containers = props
+        .docker
+        .list_containers(Some(container_list_options()))
+        .await
+        .unwrap();
+
+    assert_eq!(containers.len(), 2);
+
+    let res = props
+        .client
+        .get(&format!("{API_BASE_URL}:6188/api"))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert!(res.status().is_success());
+
+    let res = props
+        .client
+        .get(&format!("{API_BASE_URL}:6188/{PATH_PREFIX}/api"))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert!(res.status().is_success());
 }
