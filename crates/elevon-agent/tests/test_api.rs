@@ -1,6 +1,7 @@
 use std::time::Duration;
 use std::{collections::HashMap, sync::Arc};
 
+use bollard::query_parameters::ListContainersOptions;
 use bollard::{Docker, query_parameters::ListContainersOptionsBuilder};
 use elevon_agent::{
     api::{
@@ -22,6 +23,8 @@ use http::{HeaderMap, header::AUTHORIZATION};
 
 const API_BASE_URL: &'static str = "http://127.0.0.1";
 const API_PORT: u16 = 3333;
+
+const TEST_APP_NAME: &'static str = "test-app";
 
 async fn create_auth_key() -> String {
     let db = AgentDb::new(None).await.unwrap();
@@ -61,14 +64,11 @@ async fn check_server_health() {
     .expect("API did not become ready");
 }
 
-async fn check_running_container(docker: &Docker, app_name: &str) {
-    let filters = HashMap::from([("name", vec![app_name])]);
-    let options = ListContainersOptionsBuilder::new()
+fn container_list_options() -> ListContainersOptions {
+    let filters = HashMap::from([("name", vec![format!("{TEST_APP_NAME}-")])]);
+    ListContainersOptionsBuilder::new()
         .filters(&filters)
-        .build();
-
-    let containers = docker.list_containers(Some(options)).await.unwrap();
-    assert!(!containers.is_empty(), "container is not running");
+        .build()
 }
 
 #[tokio::test]
@@ -98,19 +98,21 @@ async fn test_api() {
     let request_headers = resolve_headers().await;
     let client = reqwest::Client::new();
 
-    send_deployment(&client, &request_headers, &docker).await;
+    test_first_deployment(&client, &request_headers, &docker).await;
+
+    test_redeployment(&client, &request_headers, &docker).await;
 
     proxy.kill().await.unwrap();
     server.abort();
     let _ = server.await;
 }
 
-async fn send_deployment(client: &reqwest::Client, request_headers: &HeaderMap, docker: &Docker) {
-    let payload = AppDeployPayload {
+fn test_app(app_suffix: &str) -> AppDeployPayload {
+    AppDeployPayload {
         apps: vec![AppPayload {
             image_ref: image_tag(),
             project: "test".to_string(),
-            name: "test-app".to_string(),
+            name: format!("{TEST_APP_NAME}-{app_suffix}"),
             keep_releases: 1,
             role: elevon_contracts::deploy::AppRole::Web,
             routing: Some(AppRoutingPayload {
@@ -125,20 +127,35 @@ async fn send_deployment(client: &reqwest::Client, request_headers: &HeaderMap, 
             },
             ..Default::default()
         }],
-    };
+    }
+}
 
+async fn deploy_app(client: &reqwest::Client, request_headers: &HeaderMap, app_suffix: &str) {
     let res = client
         .post(format!("{API_BASE_URL}:{API_PORT}/deploy"))
         .headers(request_headers.clone())
-        .json(&payload)
+        .json(&test_app(app_suffix))
         .send()
         .await
         .unwrap();
 
     let stream = res.bytes_stream();
     log_stream_events(stream).await.expect("deployment failed");
+}
 
-    check_running_container(docker, "test-app-").await;
+async fn test_first_deployment(
+    client: &reqwest::Client,
+    request_headers: &HeaderMap,
+    docker: &Docker,
+) {
+    deploy_app(client, request_headers, "1").await;
+
+    let containers = docker
+        .list_containers(Some(container_list_options()))
+        .await
+        .unwrap();
+
+    assert_eq!(containers.len(), 1);
 
     let server_res = client
         .get(&format!("{API_BASE_URL}:6188/api"))
@@ -148,4 +165,31 @@ async fn send_deployment(client: &reqwest::Client, request_headers: &HeaderMap, 
         .unwrap();
 
     assert!(server_res.status().is_success());
+}
+
+async fn test_redeployment(client: &reqwest::Client, request_headers: &HeaderMap, docker: &Docker) {
+    let before = docker
+        .list_containers(Some(container_list_options()))
+        .await
+        .unwrap();
+
+    assert_eq!(before.len(), 1);
+    let old_id = before[0].id.clone().expect("container ID missing");
+
+    deploy_app(client, request_headers, "1").await;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let running = docker
+                .list_containers(Some(container_list_options()))
+                .await
+                .unwrap();
+            if !running.iter().any(|c| c.id.as_deref() == Some(&old_id)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("old container did not drain");
 }
