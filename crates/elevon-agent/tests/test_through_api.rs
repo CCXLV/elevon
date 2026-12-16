@@ -113,6 +113,7 @@ async fn test_api() {
     test_first_deployment(&deployment_props).await;
     test_redeployment(&deployment_props).await;
     test_second_app_deployment(&deployment_props).await;
+    test_second_redeployment(&deployment_props).await;
 
     proxy.kill().await.unwrap();
     server.abort();
@@ -222,14 +223,14 @@ async fn test_redeployment(props: &TestDeploymentProps) {
 }
 
 async fn test_second_app_deployment(props: &TestDeploymentProps) {
-    const PATH_PREFIX: &'static str = "test";
+    const PATH_PREFIX: &'static str = "api";
 
     let payload = AppDeployPayload {
         apps: vec![AppPayload {
             image_ref: image_tag(),
             project: "test".to_string(),
             name: format!("{TEST_APP_NAME}-2"),
-            keep_releases: 1,
+            keep_releases: 2,
             role: elevon_contracts::deploy::AppRole::Web,
             routing: Some(AppRoutingPayload {
                 domain: "test.com".to_string(),
@@ -258,6 +259,61 @@ async fn test_second_app_deployment(props: &TestDeploymentProps) {
     let res = props
         .client
         .get(&format!("{API_BASE_URL}:6188/api"))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert!(res.status().is_success());
+
+    let res = props
+        .client
+        .get(&format!("{API_BASE_URL}:6188/{PATH_PREFIX}/api"))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert!(res.status().is_success());
+}
+
+async fn test_second_redeployment(props: &TestDeploymentProps) {
+    const PATH_PREFIX: &'static str = "v2/api";
+
+    let payload = AppDeployPayload {
+        apps: vec![AppPayload {
+            image_ref: image_tag(),
+            project: "test".to_string(),
+            name: format!("{TEST_APP_NAME}-2"),
+            keep_releases: 2,
+            role: elevon_contracts::deploy::AppRole::Web,
+            routing: Some(AppRoutingPayload {
+                domain: "test.com".to_string(),
+                path_prefix: Some(PATH_PREFIX.to_string()),
+                tls: None,
+                config: AppRoutingConfigPayload::Server(8000),
+            }),
+            healthcheck: AppHealthCheckConfig {
+                path: Some("/api".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+    };
+
+    deploy_app(&props.client, &props.request_headers, "1", Some(payload)).await;
+
+    let containers = props
+        .docker
+        .list_containers(Some(container_list_options()))
+        .await
+        .unwrap();
+
+    assert_eq!(containers.len(), 2);
+
+    let res = props
+        .client
+        .get(&format!("{API_BASE_URL}:6188/test/api"))
         .header("Host", "test.com")
         .send()
         .await
