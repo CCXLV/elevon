@@ -142,7 +142,7 @@ async fn send_deployment(client: &reqwest::Client, request_headers: &HeaderMap, 
     check_running_container(docker, "test-app-").await;
 
     let server_res = client
-        .get(&format!("{API_BASE_URL}:6188/"))
+        .get(&format!("{API_BASE_URL}:6188/api"))
         .header("Host", "test.com")
         .send()
         .await
