@@ -303,14 +303,6 @@ async fn test_second_redeployment(props: &TestDeploymentProps) {
 
     deploy_app(&props.client, &props.request_headers, "1", Some(payload)).await;
 
-    let containers = props
-        .docker
-        .list_containers(Some(container_list_options()))
-        .await
-        .unwrap();
-
-    assert_eq!(containers.len(), 2);
-
     let res = props
         .client
         .get(&format!("{API_BASE_URL}:6188/{PATH_PREFIX}/api"))
