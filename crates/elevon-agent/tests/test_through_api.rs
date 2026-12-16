@@ -223,7 +223,7 @@ async fn test_redeployment(props: &TestDeploymentProps) {
 }
 
 async fn test_second_app_deployment(props: &TestDeploymentProps) {
-    const PATH_PREFIX: &'static str = "api";
+    const PATH_PREFIX: &'static str = "first";
 
     let payload = AppDeployPayload {
         apps: vec![AppPayload {
@@ -310,16 +310,6 @@ async fn test_second_redeployment(props: &TestDeploymentProps) {
         .unwrap();
 
     assert_eq!(containers.len(), 2);
-
-    let res = props
-        .client
-        .get(&format!("{API_BASE_URL}:6188/test/api"))
-        .header("Host", "test.com")
-        .send()
-        .await
-        .unwrap();
-
-    assert!(res.status().is_success());
 
     let res = props
         .client
