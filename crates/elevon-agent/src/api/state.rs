@@ -153,7 +153,7 @@ impl ApiState {
 
             let route_config = DeployAppData {
                 app_id: deployment.app_id.to_string(),
-                deployment_id: deployment_id,
+                deployment_id,
                 status: container_status,
                 container_id: deployment.container_id.clone(),
                 routing: deployment.routing.as_ref().map(|r| r.for_proxy()),
@@ -178,13 +178,12 @@ impl ApiState {
                 }
             }
 
-            if !should_skip_removal {
-                if let Err(err) = self.docker.remove_container(container_id, None).await {
-                    if !should_ignore_removal_failure(&err) {
-                        tracing::warn!(%err, "Failed to remove container");
-                        bail!("Failed to remove the container");
-                    }
-                }
+            if !should_skip_removal
+                && let Err(err) = self.docker.remove_container(container_id, None).await
+                && !should_ignore_removal_failure(&err)
+            {
+                tracing::warn!(%err, "Failed to remove container");
+                bail!("Failed to remove the container");
             }
         }
 

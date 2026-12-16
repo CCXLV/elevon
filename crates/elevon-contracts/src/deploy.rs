@@ -158,7 +158,7 @@ impl AppRoutingConfigTrait for AppRoutingConfigPayload {
 
     fn port(&self) -> Option<u16> {
         match self {
-            Self::Server(port) => Some(port.clone()),
+            Self::Server(port) => Some(*port),
             Self::Static(_) => None,
         }
     }
