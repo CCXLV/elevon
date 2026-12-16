@@ -174,6 +174,11 @@ impl AppRoutingConfigTrait for AppRoutingConfigPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppRoutingPayload {
     pub domain: String,
+    /// `""` and `/` defaults to `None`.
+    ///
+    /// `api` resolves to `/api`.
+    ///
+    /// `/api/` resolves to `/api`.
     #[serde(default, deserialize_with = "deserialize_stripped_prefix")]
     pub path_prefix: Option<String>,
     pub tls: Option<TlsConfig>,
@@ -291,7 +296,18 @@ where
     D: Deserializer<'de>,
 {
     let opt: Option<String> = Option::deserialize(deserializer)?;
-    Ok(opt.map(|prefix| prefix.trim_end_matches('/').to_string()))
+    Ok(opt
+        .map(|prefix| {
+            let prefix = prefix.trim_end_matches('/').to_string();
+            if prefix.is_empty() {
+                return None;
+            }
+            if prefix.starts_with("/") {
+                return Some(prefix);
+            }
+            return Some(format!("/{prefix}"));
+        })
+        .flatten())
 }
 
 #[cfg(test)]

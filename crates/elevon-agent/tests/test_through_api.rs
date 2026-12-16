@@ -222,7 +222,7 @@ async fn test_redeployment(props: &TestDeploymentProps) {
 }
 
 async fn test_second_app_deployment(props: &TestDeploymentProps) {
-    const PATH_PREFIX: &'static str = "/test";
+    const PATH_PREFIX: &'static str = "test";
 
     let payload = AppDeployPayload {
         apps: vec![AppPayload {
