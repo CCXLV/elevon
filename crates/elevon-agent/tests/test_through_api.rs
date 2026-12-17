@@ -25,6 +25,7 @@ use http::{HeaderMap, header::AUTHORIZATION};
 const API_BASE_URL: &'static str = "http://127.0.0.1";
 const API_PORT: u16 = 3333;
 
+const TEST_PROJECT: &'static str = "test-project";
 const TEST_APP_NAME: &'static str = "test-app";
 const DEPLOYMENT_PREFIX: &'static str = "first";
 const SECOND_DEPLOYMENT_PREFIX: &'static str = "v2/first";
@@ -182,7 +183,7 @@ async fn deploy_app(
 /// Deploys a server application
 async fn test_first_deployment(props: &TestDeploymentProps) {
     let payload = app_payload(
-        "test",
+        TEST_PROJECT,
         &format!("{TEST_APP_NAME}-1"),
         AppRole::Web,
         None,
@@ -219,7 +220,7 @@ async fn test_first_deployment(props: &TestDeploymentProps) {
 /// Re-deploys `(1)`
 async fn test_redeployment(props: &TestDeploymentProps) {
     let payload = app_payload(
-        "test",
+        TEST_PROJECT,
         &format!("{TEST_APP_NAME}-1"),
         AppRole::Web,
         None,
@@ -271,13 +272,13 @@ async fn test_redeployment(props: &TestDeploymentProps) {
 }
 
 /// `(2)`
-/// 
+///
 /// Deploys the same application as `(1)` on the same domain but on a `path_prefix`.
 /// Now there would be two apps running on the same domain only separated with the path prefix.
 /// This also checks that both apps are still accessible by sending HTTP requests.
 async fn test_second_app_deployment(props: &TestDeploymentProps) {
     let payload = app_payload(
-        "test",
+        TEST_PROJECT,
         &format!("{TEST_APP_NAME}-2"),
         AppRole::Web,
         None,
@@ -324,7 +325,7 @@ async fn test_second_app_deployment(props: &TestDeploymentProps) {
 /// This re-deploys `(2)` but with a different `path_prefix`.
 async fn test_second_redeployment(props: &TestDeploymentProps) {
     let payload = app_payload(
-        "test",
+        TEST_PROJECT,
         &format!("{TEST_APP_NAME}-2"),
         AppRole::Web,
         None,
@@ -336,14 +337,12 @@ async fn test_second_redeployment(props: &TestDeploymentProps) {
         }),
         Some("/api"),
     );
-    
+
     deploy_app(&props.client, &props.request_headers, &payload).await;
 
     let res = props
         .client
-        .get(&format!(
-            "{API_BASE_URL}:6188/{DEPLOYMENT_PREFIX}/api"
-        ))
+        .get(&format!("{API_BASE_URL}:6188/{DEPLOYMENT_PREFIX}/api"))
         .header("Host", "test.com")
         .send()
         .await

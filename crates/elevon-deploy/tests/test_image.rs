@@ -1,4 +1,3 @@
-use anyhow::Result;
 use elevon_config::ElevonConfig;
 use elevon_deploy::{
     cli::BuildArgs,
@@ -8,8 +7,8 @@ use elevon_deploy::{
 
 const CONFIG_PATH: &str = "../../tests/test_app/config.yml";
 
-fn get_config() -> Result<(Config, RegistryConfig)> {
-    let config = Config::from_file(CONFIG_PATH)?;
+fn get_config() -> (Config, RegistryConfig) {
+    let config = Config::from_file(CONFIG_PATH).unwrap();
 
     let registry_config = RegistryConfig {
         server: "localhost:5000".to_string(),
@@ -17,13 +16,13 @@ fn get_config() -> Result<(Config, RegistryConfig)> {
         password: "test".to_string(),
     };
 
-    Ok((config, registry_config))
+    (config, registry_config)
 }
 
 #[tokio::test]
 #[cfg(feature = "heavy_tests")]
-async fn test_build_and_push_image() -> Result<()> {
-    let (config, registry_config) = get_config()?;
+async fn test_build_and_push_image() {
+    let (config, registry_config) = get_config();
 
     build_image(
         &config.image,
@@ -32,8 +31,10 @@ async fn test_build_and_push_image() -> Result<()> {
         CONFIG_PATH,
         &BuildArgs::default(),
     )
-    .await?;
-    push_image(&config.image, &registry_config, &config.build, CONFIG_PATH).await?;
+    .await
+    .unwrap();
 
-    Ok(())
+    push_image(&config.image, &registry_config, &config.build, CONFIG_PATH)
+        .await
+        .unwrap();
 }
