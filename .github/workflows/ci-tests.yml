@@ -15,8 +15,49 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -z "$BASE_SHA" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          patterns=(
+            'crates/*'
+            'tests/*'
+            '.github/*'
+            '.elevon/*'
+            'Cargo.toml'
+            'Cargo.lock'
+            'docker-compose.yml'
+          )
+
+          files=$(git diff --no-renames --name-only "$BASE_SHA" HEAD)
+          while IFS= read -r file; do
+            for pattern in "${patterns[@]}"; do
+              if [[ "$file" == $pattern ]]; then
+                echo "rust=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+          done <<< "$files"
+
+          echo "rust=false" >> "$GITHUB_OUTPUT"
+
   rust-checks:
-    if: ${{ github.event.pull_request.draft == false }}
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -47,3 +88,16 @@ jobs:
 
       - name: cargo test
         run: cargo test --workspace --exclude elevon-deploy --exclude elevon-agent --all-targets --all-features
+
+  ci-result:
+    if: ${{ always() }}
+    needs: [changes, rust-checks]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUST_NEEDED: ${{ needs.changes.outputs.rust }}
+          RUST_RESULT: ${{ needs.rust-checks.result }}
+        run: |
+          if [ "$CHANGES_RESULT" != success ]; then exit 1; fi
+          if [ "$RUST_NEEDED" = true ] && [ "$RUST_RESULT" != success ]; then exit 1; fi
