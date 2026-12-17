@@ -16,6 +16,20 @@ COPY . .
 
 RUN pnpm run build
 
-FROM scratch
+FROM node:24-slim
 
-COPY --from=builder /app/dist/client /client
+RUN corepack enable
+
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV PORT=8000
+
+COPY --from=builder /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile --prod
+
+COPY --from=builder /app/dist ./dist
+
+EXPOSE 8000
+
+CMD ["pnpm", "start"]
