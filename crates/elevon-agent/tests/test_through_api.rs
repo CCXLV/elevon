@@ -15,8 +15,8 @@ use elevon_agent::{
 use elevon_config::ElevonConfig;
 use elevon_contracts::deploy::config::AppHealthCheckConfig;
 use elevon_contracts::deploy::{
-    AppDeployPayload, AppPayload, AppRollback, AppRollbackPayload, AppRoutingConfigPayload,
-    AppRoutingPayload, log_stream_events,
+    AppDeployPayload, AppPayload, AppRole, AppRollback, AppRollbackPayload,
+    AppRoutingConfigPayload, AppRoutingPayload, log_stream_events,
 };
 use elevon_deploy::image::util::{get_build_context, image_reference};
 use elevon_deploy::util::get_image_tag;
@@ -134,22 +134,24 @@ async fn test_through_api() {
     let _ = server.await;
 }
 
-fn test_app(app_suffix: &str) -> AppDeployPayload {
+fn app_payload(
+    project: &str,
+    name: &str,
+    role: AppRole,
+    image_ref: Option<String>,
+    routing: Option<AppRoutingPayload>,
+    healthcheck_path: Option<&str>,
+) -> AppDeployPayload {
     AppDeployPayload {
         apps: vec![AppPayload {
-            image_ref: image_tag(),
-            project: "test".to_string(),
-            name: format!("{TEST_APP_NAME}-{app_suffix}"),
-            keep_releases: 1,
-            role: elevon_contracts::deploy::AppRole::Web,
-            routing: Some(AppRoutingPayload {
-                domain: "test.com".to_string(),
-                path_prefix: None,
-                tls: None,
-                config: AppRoutingConfigPayload::Server(8000),
-            }),
+            image_ref: image_ref.unwrap_or(image_tag()),
+            project: project.to_owned(),
+            name: name.to_owned(),
+            keep_releases: 2,
+            role,
+            routing,
             healthcheck: AppHealthCheckConfig {
-                path: Some("/api".to_string()),
+                path: healthcheck_path.map(str::to_owned),
                 ..Default::default()
             },
             vars: registry_vars(),
@@ -161,13 +163,12 @@ fn test_app(app_suffix: &str) -> AppDeployPayload {
 async fn deploy_app(
     client: &reqwest::Client,
     request_headers: &HeaderMap,
-    app_suffix: &str,
-    custom_payload: Option<AppDeployPayload>,
+    payload: &AppDeployPayload,
 ) {
     let res = client
         .post(format!("{API_BASE_URL}:{API_PORT}/deploy"))
         .headers(request_headers.clone())
-        .json(&custom_payload.unwrap_or(test_app(app_suffix)))
+        .json(payload)
         .send()
         .await
         .unwrap();
@@ -176,8 +177,25 @@ async fn deploy_app(
     log_stream_events(stream).await.expect("deployment failed");
 }
 
+/// `(1)`
+///
+/// Deploys a server application
 async fn test_first_deployment(props: &TestDeploymentProps) {
-    deploy_app(&props.client, &props.request_headers, "1", None).await;
+    let payload = app_payload(
+        "test",
+        &format!("{TEST_APP_NAME}-1"),
+        AppRole::Web,
+        None,
+        Some(AppRoutingPayload {
+            domain: "test.com".to_string(),
+            path_prefix: None,
+            tls: None,
+            config: AppRoutingConfigPayload::Server(8000),
+        }),
+        Some("/api"),
+    );
+
+    deploy_app(&props.client, &props.request_headers, &payload).await;
 
     let containers = props
         .docker
@@ -198,7 +216,22 @@ async fn test_first_deployment(props: &TestDeploymentProps) {
     assert!(server_res.status().is_success());
 }
 
+/// Re-deploys `(1)`
 async fn test_redeployment(props: &TestDeploymentProps) {
+    let payload = app_payload(
+        "test",
+        &format!("{TEST_APP_NAME}-1"),
+        AppRole::Web,
+        None,
+        Some(AppRoutingPayload {
+            domain: "test.com".to_string(),
+            path_prefix: None,
+            tls: None,
+            config: AppRoutingConfigPayload::Server(8000),
+        }),
+        Some("/api"),
+    );
+
     let before = props
         .docker
         .list_containers(Some(container_list_options()))
@@ -208,7 +241,7 @@ async fn test_redeployment(props: &TestDeploymentProps) {
     assert_eq!(before.len(), 1);
     let old_id = before[0].id.clone().expect("container ID missing");
 
-    deploy_app(&props.client, &props.request_headers, "1", None).await;
+    deploy_app(&props.client, &props.request_headers, &payload).await;
 
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -237,30 +270,27 @@ async fn test_redeployment(props: &TestDeploymentProps) {
     assert!(server_res.status().is_success());
 }
 
+/// `(2)`
+/// 
+/// Deploys the same application as `(1)` on the same domain but on a `path_prefix`.
+/// Now there would be two apps running on the same domain only separated with the path prefix.
+/// This also checks that both apps are still accessible by sending HTTP requests.
 async fn test_second_app_deployment(props: &TestDeploymentProps) {
-    let payload = AppDeployPayload {
-        apps: vec![AppPayload {
-            image_ref: image_tag(),
-            project: "test".to_string(),
-            name: format!("{TEST_APP_NAME}-2"),
-            keep_releases: 2,
-            role: elevon_contracts::deploy::AppRole::Web,
-            routing: Some(AppRoutingPayload {
-                domain: "test.com".to_string(),
-                path_prefix: Some(DEPLOYMENT_PREFIX.to_string()),
-                tls: None,
-                config: AppRoutingConfigPayload::Server(8000),
-            }),
-            healthcheck: AppHealthCheckConfig {
-                path: Some("/api".to_string()),
-                ..Default::default()
-            },
-            vars: registry_vars(),
-            ..Default::default()
-        }],
-    };
+    let payload = app_payload(
+        "test",
+        &format!("{TEST_APP_NAME}-2"),
+        AppRole::Web,
+        None,
+        Some(AppRoutingPayload {
+            domain: "test.com".to_string(),
+            path_prefix: Some(DEPLOYMENT_PREFIX.to_string()),
+            tls: None,
+            config: AppRoutingConfigPayload::Server(8000),
+        }),
+        Some("/api"),
+    );
 
-    deploy_app(&props.client, &props.request_headers, "1", Some(payload)).await;
+    deploy_app(&props.client, &props.request_headers, &payload).await;
 
     let containers = props
         .docker
@@ -291,30 +321,36 @@ async fn test_second_app_deployment(props: &TestDeploymentProps) {
     assert!(res.status().is_success());
 }
 
+/// This re-deploys `(2)` but with a different `path_prefix`.
 async fn test_second_redeployment(props: &TestDeploymentProps) {
-    let payload = AppDeployPayload {
-        apps: vec![AppPayload {
-            image_ref: image_tag(),
-            project: "test".to_string(),
-            name: format!("{TEST_APP_NAME}-2"),
-            keep_releases: 2,
-            role: elevon_contracts::deploy::AppRole::Web,
-            routing: Some(AppRoutingPayload {
-                domain: "test.com".to_string(),
-                path_prefix: Some(SECOND_DEPLOYMENT_PREFIX.to_string()),
-                tls: None,
-                config: AppRoutingConfigPayload::Server(8000),
-            }),
-            healthcheck: AppHealthCheckConfig {
-                path: Some("/api".to_string()),
-                ..Default::default()
-            },
-            vars: registry_vars(),
-            ..Default::default()
-        }],
-    };
+    let payload = app_payload(
+        "test",
+        &format!("{TEST_APP_NAME}-2"),
+        AppRole::Web,
+        None,
+        Some(AppRoutingPayload {
+            domain: "test.com".to_string(),
+            path_prefix: Some(SECOND_DEPLOYMENT_PREFIX.to_string()),
+            tls: None,
+            config: AppRoutingConfigPayload::Server(8000),
+        }),
+        Some("/api"),
+    );
+    
+    deploy_app(&props.client, &props.request_headers, &payload).await;
 
-    deploy_app(&props.client, &props.request_headers, "1", Some(payload)).await;
+    let res = props
+        .client
+        .get(&format!(
+            "{API_BASE_URL}:6188/{DEPLOYMENT_PREFIX}/api"
+        ))
+        .header("Host", "test.com")
+        .send()
+        .await
+        .unwrap();
+
+    // Checking that previosuly deployed app is no longer accessible.
+    assert_eq!(res.status(), 404);
 
     let res = props
         .client
