@@ -198,14 +198,6 @@ async fn test_first_deployment(props: &TestDeploymentProps) {
 
     deploy_app(&props.client, &props.request_headers, &payload).await;
 
-    let containers = props
-        .docker
-        .list_containers(Some(container_list_options()))
-        .await
-        .unwrap();
-
-    // assert_eq!(containers.len(), 1);
-
     let server_res = props
         .client
         .get(&format!("{API_BASE_URL}:6188/api"))
@@ -292,14 +284,6 @@ async fn test_second_app_deployment(props: &TestDeploymentProps) {
     );
 
     deploy_app(&props.client, &props.request_headers, &payload).await;
-
-    let containers = props
-        .docker
-        .list_containers(Some(container_list_options()))
-        .await
-        .unwrap();
-
-    // assert_eq!(containers.len(), 2);
 
     let res = props
         .client
