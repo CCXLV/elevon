@@ -552,6 +552,7 @@ impl ProxyHttp for ProxyService {
         ctx.backend_runtime = Some(backend_runtime);
 
         if let RouteTarget::Static(static_route) = path_route.target.as_ref() {
+            // TODO: This causes Pingora to make an ERROR log
             static_route
                 .handle_request(&path_route.props, session)
                 .await?;
