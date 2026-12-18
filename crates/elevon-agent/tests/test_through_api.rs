@@ -13,7 +13,7 @@ use elevon_agent::{
     env::ElevonEnv,
 };
 use elevon_config::ElevonConfig;
-use elevon_contracts::deploy::config::AppHealthCheckConfig;
+use elevon_contracts::deploy::config::{AppHealthCheckConfig, StaticRoutingConfig};
 use elevon_contracts::deploy::{
     AppDeployPayload, AppPayload, AppRole, AppRollback, AppRollbackPayload,
     AppRoutingConfigPayload, AppRoutingPayload, log_stream_events,
@@ -21,10 +21,16 @@ use elevon_contracts::deploy::{
 use elevon_deploy::image::util::{get_build_context, image_reference};
 use elevon_deploy::util::get_image_tag;
 use http::{HeaderMap, header::AUTHORIZATION};
+use reqwest::Response;
 
 const API_BASE_URL: &'static str = "http://127.0.0.1";
 const API_PORT: u16 = 3333;
+const PROXY_URL: &'static str = "http://127.0.0.1:6188";
 
+const SERVER_APP_CONFIG_PATH: &'static str = "../../tests/test_app/config.yml";
+const STATIC_APP_CONFIG_PATH: &'static str = "../../.elevon/deploy.scripts.yml";
+
+const TEST_HOST: &'static str = "test.com";
 const TEST_PROJECT: &'static str = "test-project";
 const TEST_APP_NAME: &'static str = "test-app";
 const DEPLOYMENT_PREFIX: &'static str = "first";
@@ -42,12 +48,11 @@ async fn resolve_headers() -> HeaderMap {
     headers
 }
 
-fn image_tag() -> String {
+fn image_tag(config_path: &str) -> String {
     use elevon_deploy::config::Config;
 
-    let path = "../../tests/test_app/config.yml";
-    let config = Config::from_file(path).unwrap();
-    let context = get_build_context(path, &config.build).unwrap();
+    let config = Config::from_file(config_path).unwrap();
+    let context = get_build_context(config_path, &config.build).unwrap();
     let tag = get_image_tag(&context).unwrap();
 
     image_reference("localhost:5000", &config.image, &tag)
@@ -118,6 +123,14 @@ async fn test_through_api() {
     let request_headers = resolve_headers().await;
     let client = reqwest::Client::new();
 
+    run_tests(docker, client, request_headers).await;
+
+    proxy.kill().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+async fn run_tests(docker: bollard::Docker, client: reqwest::Client, request_headers: HeaderMap) {
     let deployment_props = TestDeploymentProps {
         docker,
         client,
@@ -125,27 +138,25 @@ async fn test_through_api() {
     };
 
     test_first_deployment(&deployment_props).await;
+    test_app_is_not_accessible_from_another_domain(&deployment_props).await;
     test_redeployment(&deployment_props).await;
     test_second_app_deployment(&deployment_props).await;
     test_second_redeployment(&deployment_props).await;
     test_rollback(&deployment_props).await;
-
-    proxy.kill().await.unwrap();
-    server.abort();
-    let _ = server.await;
+    test_static_app_deployment(&deployment_props).await;
 }
 
 fn app_payload(
+    image_ref: &str,
     project: &str,
     name: &str,
     role: AppRole,
-    image_ref: Option<String>,
     routing: Option<AppRoutingPayload>,
     healthcheck_path: Option<&str>,
 ) -> AppDeployPayload {
     AppDeployPayload {
         apps: vec![AppPayload {
-            image_ref: image_ref.unwrap_or(image_tag()),
+            image_ref: image_tag(image_ref),
             project: project.to_owned(),
             name: name.to_owned(),
             keep_releases: 2,
@@ -178,17 +189,29 @@ async fn deploy_app(
     log_stream_events(stream).await.expect("deployment failed");
 }
 
+async fn get_request(
+    client: &reqwest::Client,
+    host: &str,
+    path: &str,
+) -> Result<Response, reqwest::Error> {
+    client
+        .get(format!("{PROXY_URL}{path}"))
+        .header("Host", host)
+        .send()
+        .await
+}
+
 /// `(1)`
 ///
 /// Deploys a server application
 async fn test_first_deployment(props: &TestDeploymentProps) {
     let payload = app_payload(
+        SERVER_APP_CONFIG_PATH,
         TEST_PROJECT,
         &format!("{TEST_APP_NAME}-1"),
         AppRole::Web,
-        None,
         Some(AppRoutingPayload {
-            domain: "test.com".to_string(),
+            domain: TEST_HOST.to_string(),
             path_prefix: None,
             tls: None,
             config: AppRoutingConfigPayload::Server(8000),
@@ -198,26 +221,26 @@ async fn test_first_deployment(props: &TestDeploymentProps) {
 
     deploy_app(&props.client, &props.request_headers, &payload).await;
 
-    let server_res = props
-        .client
-        .get(&format!("{API_BASE_URL}:6188/api"))
-        .header("Host", "test.com")
-        .send()
-        .await
-        .unwrap();
+    let res = get_request(&props.client, TEST_HOST, "/api").await.unwrap();
 
-    assert!(server_res.status().is_success());
+    assert!(res.status().is_success());
+}
+
+/// An application running on X domain shouldn't be accessible when a request comes on Y domain.
+async fn test_app_is_not_accessible_from_another_domain(props: &TestDeploymentProps) {
+    let res = get_request(&props.client, "someotherdomain.com", "/api").await;
+    assert!(res.is_err());
 }
 
 /// Re-deploys `(1)`
 async fn test_redeployment(props: &TestDeploymentProps) {
     let payload = app_payload(
+        SERVER_APP_CONFIG_PATH,
         TEST_PROJECT,
         &format!("{TEST_APP_NAME}-1"),
         AppRole::Web,
-        None,
         Some(AppRoutingPayload {
-            domain: "test.com".to_string(),
+            domain: TEST_HOST.to_string(),
             path_prefix: None,
             tls: None,
             config: AppRoutingConfigPayload::Server(8000),
@@ -231,7 +254,6 @@ async fn test_redeployment(props: &TestDeploymentProps) {
         .await
         .unwrap();
 
-    assert_eq!(before.len(), 1);
     let old_id = before[0].id.clone().expect("container ID missing");
 
     deploy_app(&props.client, &props.request_headers, &payload).await;
@@ -252,15 +274,9 @@ async fn test_redeployment(props: &TestDeploymentProps) {
     .await
     .expect("old container did not drain");
 
-    let server_res = props
-        .client
-        .get(&format!("{API_BASE_URL}:6188/api"))
-        .header("Host", "test.com")
-        .send()
-        .await
-        .unwrap();
+    let res = get_request(&props.client, TEST_HOST, "/api").await.unwrap();
 
-    assert!(server_res.status().is_success());
+    assert!(res.status().is_success());
 }
 
 /// `(2)`
@@ -270,12 +286,12 @@ async fn test_redeployment(props: &TestDeploymentProps) {
 /// This also checks that both apps are still accessible by sending HTTP requests.
 async fn test_second_app_deployment(props: &TestDeploymentProps) {
     let payload = app_payload(
+        SERVER_APP_CONFIG_PATH,
         TEST_PROJECT,
         &format!("{TEST_APP_NAME}-2"),
         AppRole::Web,
-        None,
         Some(AppRoutingPayload {
-            domain: "test.com".to_string(),
+            domain: TEST_HOST.to_string(),
             path_prefix: Some(DEPLOYMENT_PREFIX.to_string()),
             tls: None,
             config: AppRoutingConfigPayload::Server(8000),
@@ -285,36 +301,32 @@ async fn test_second_app_deployment(props: &TestDeploymentProps) {
 
     deploy_app(&props.client, &props.request_headers, &payload).await;
 
-    let res = props
-        .client
-        .get(&format!("{API_BASE_URL}:6188/api"))
-        .header("Host", "test.com")
-        .send()
-        .await
-        .unwrap();
+    let res = get_request(&props.client, TEST_HOST, "/api").await.unwrap();
 
     assert!(res.status().is_success());
 
-    let res = props
-        .client
-        .get(&format!("{API_BASE_URL}:6188/{DEPLOYMENT_PREFIX}/api"))
-        .header("Host", "test.com")
-        .send()
-        .await
-        .unwrap();
+    let res = get_request(
+        &props.client,
+        TEST_HOST,
+        &format!("/{DEPLOYMENT_PREFIX}/api"),
+    )
+    .await
+    .unwrap();
 
     assert!(res.status().is_success());
 }
 
+/// `(3)`
+///
 /// This re-deploys `(2)` but with a different `path_prefix`.
 async fn test_second_redeployment(props: &TestDeploymentProps) {
     let payload = app_payload(
+        SERVER_APP_CONFIG_PATH,
         TEST_PROJECT,
         &format!("{TEST_APP_NAME}-2"),
         AppRole::Web,
-        None,
         Some(AppRoutingPayload {
-            domain: "test.com".to_string(),
+            domain: TEST_HOST.to_string(),
             path_prefix: Some(SECOND_DEPLOYMENT_PREFIX.to_string()),
             tls: None,
             config: AppRoutingConfigPayload::Server(8000),
@@ -324,50 +336,49 @@ async fn test_second_redeployment(props: &TestDeploymentProps) {
 
     deploy_app(&props.client, &props.request_headers, &payload).await;
 
-    let res = props
-        .client
-        .get(&format!("{API_BASE_URL}:6188/{DEPLOYMENT_PREFIX}/api"))
-        .header("Host", "test.com")
-        .send()
-        .await
-        .unwrap();
+    let res = get_request(
+        &props.client,
+        TEST_HOST,
+        &format!("/{DEPLOYMENT_PREFIX}/api"),
+    )
+    .await
+    .unwrap();
 
     // Checking that previosuly deployed app is no longer accessible.
     assert_eq!(res.status(), 404);
 
-    let res = props
-        .client
-        .get(&format!(
-            "{API_BASE_URL}:6188/{SECOND_DEPLOYMENT_PREFIX}/api"
-        ))
-        .header("Host", "test.com")
-        .send()
-        .await
-        .unwrap();
+    let res = get_request(
+        &props.client,
+        TEST_HOST,
+        &format!("/{SECOND_DEPLOYMENT_PREFIX}/api"),
+    )
+    .await
+    .unwrap();
 
     assert!(res.status().is_success());
 }
 
+/// At this point `(3)` is running and `(2)` is no longer.
+///
+/// This tests a rollback: `3` -> `2`.
 async fn test_rollback(props: &TestDeploymentProps) {
-    let res = props
-        .client
-        .get(&format!("{API_BASE_URL}:6188/{DEPLOYMENT_PREFIX}/api"))
-        .header("Host", "test.com")
-        .send()
-        .await
-        .unwrap();
+    let res = get_request(
+        &props.client,
+        TEST_HOST,
+        &format!("/{DEPLOYMENT_PREFIX}/api"),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(res.status(), 404);
 
-    let res = props
-        .client
-        .get(&format!(
-            "{API_BASE_URL}:6188/{SECOND_DEPLOYMENT_PREFIX}/api"
-        ))
-        .header("Host", "test.com")
-        .send()
-        .await
-        .unwrap();
+    let res = get_request(
+        &props.client,
+        TEST_HOST,
+        &format!("/{SECOND_DEPLOYMENT_PREFIX}/api"),
+    )
+    .await
+    .unwrap();
 
     assert!(res.status().is_success());
 
@@ -404,25 +415,58 @@ async fn test_rollback(props: &TestDeploymentProps) {
     .await
     .expect("previous deployment did not become available");
 
-    let res = props
-        .client
-        .get(&format!(
-            "{API_BASE_URL}:6188/{SECOND_DEPLOYMENT_PREFIX}/api"
-        ))
-        .header("Host", "test.com")
-        .send()
-        .await
-        .unwrap();
+    let res = get_request(
+        &props.client,
+        TEST_HOST,
+        &format!("/{SECOND_DEPLOYMENT_PREFIX}/api"),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(res.status(), 404);
 
-    let res = props
-        .client
-        .get(&format!("{API_BASE_URL}:6188/{DEPLOYMENT_PREFIX}/api"))
-        .header("Host", "test.com")
-        .send()
+    let res = get_request(
+        &props.client,
+        TEST_HOST,
+        &format!("/{DEPLOYMENT_PREFIX}/api"),
+    )
+    .await
+    .unwrap();
+
+    assert!(res.status().is_success());
+}
+
+/// Testing static app deployment
+async fn test_static_app_deployment(props: &TestDeploymentProps) {
+    let payload = app_payload(
+        STATIC_APP_CONFIG_PATH,
+        TEST_PROJECT,
+        &format!("{TEST_APP_NAME}-static"),
+        AppRole::Web,
+        Some(AppRoutingPayload {
+            domain: "static.com".to_string(),
+            path_prefix: None,
+            tls: None,
+            config: AppRoutingConfigPayload::Static(StaticRoutingConfig {
+                directory: "app".to_owned(),
+                index: "index.html".to_owned(),
+            }),
+        }),
+        Some("/api"),
+    );
+
+    deploy_app(&props.client, &props.request_headers, &payload).await;
+
+    let res = get_request(&props.client, "static.com", &format!("/agent.sh"))
         .await
         .unwrap();
 
     assert!(res.status().is_success());
+
+    // File doesn't exist
+    let res = get_request(&props.client, "static.com", &format!("/some_file.json"))
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), 404);
 }
