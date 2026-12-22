@@ -10,15 +10,34 @@ it.
 ```yaml
 routing:
   domain: app.example.com
+  path: /api
   port: 3000
 ```
 
 | Field | Meaning |
 | --- | --- |
 | `domain` | Hostname the proxy should route to this app |
+| `path` <span className="doc-optional">optional</span> | URL path prefix. Can also be written as `path_prefix`. |
 | `port` <span className="doc-optional">optional</span> | Container listen port. Supports `$NAME`. Not used for static apps. |
 | `tls` <span className="doc-optional">optional</span> | PEM cert and key **content** (often via `$ENV`), not filesystem paths |
 | `static` <span className="doc-optional">optional</span> | Serve extracted files instead of a long-running container |
+
+### `path`
+
+Use `path` to host an app below a prefix on a shared domain:
+
+```yaml
+routing:
+  domain: app.example.com
+  path: /v1
+  port: 3000
+```
+
+Requests to `app.example.com/v1/...` are rewritten by the proxy before
+they reach the app, so the app receives `/...` rather than `/v1/...`.
+The prefix is optional. If omitted or set to `/`, it has no effect.
+
+When two apps use the same domain, the longest matching path prefix wins.
 
 ### `tls`
 
