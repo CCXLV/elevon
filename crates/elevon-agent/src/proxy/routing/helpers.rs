@@ -10,6 +10,20 @@ pub fn error_response(message: impl Into<String>, status_code: u16) -> Box<Error
     Error::explain(ErrorType::HTTPStatus(status_code), message.into())
 }
 
+pub async fn not_found_response_headers(session: &mut Session) -> pingora::Result<()> {
+    let mut header = ResponseHeader::build(404, Some(3))?;
+    header.insert_header("Content-Type", "text/plain")?;
+
+    session
+        .write_response_header(Box::new(header), false)
+        .await?;
+    session
+        .write_response_body(Some(bytes::Bytes::from("404 Not Found")), true)
+        .await?;
+
+    Ok(())
+}
+
 fn extract_domain(host: &HeaderValue) -> Option<&str> {
     let host_str = host.to_str().ok()?;
 

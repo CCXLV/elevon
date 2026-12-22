@@ -21,7 +21,10 @@ use crate::{
     api::db::models::DeploymentStatus,
     env::ElevonEnv,
     proxy::{
-        routing::helpers::{error_response, extract_domain_and_path, file_response, uri_rewrite},
+        routing::helpers::{
+            error_response, extract_domain_and_path, file_response, not_found_response_headers,
+            uri_rewrite,
+        },
         tls::DynamicCert,
         types::{BackendRuntime, DeployAppData},
     },
@@ -552,9 +555,12 @@ impl ProxyHttp for ProxyService {
         ctx.backend_runtime = Some(backend_runtime);
 
         if let RouteTarget::Static(static_route) = path_route.target.as_ref() {
-            static_route
+            if let Err(_) = static_route
                 .handle_request(&path_route.props, session)
-                .await?;
+                .await
+            {
+                not_found_response_headers(session).await?;
+            }
             return Ok(true);
         }
 
