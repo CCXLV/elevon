@@ -8,8 +8,8 @@ heavy_tests = []
 
 [dependencies]
 shlex = "2.0.1"
-bytesize = { version = "2.7.0", features = ["serde"] }
-ignore = "0.4.34"
+bytesize = { version = "2.9.0", features = ["serde"] }
+ignore = "0.4.35"
 
 anyhow.workspace = true
 async-trait.workspace = true

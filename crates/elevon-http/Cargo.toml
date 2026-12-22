@@ -5,8 +5,8 @@ edition = "2024"
 
 [dependencies]
 base64 = "0.23.1"
-rand = "0.10.3"
-tracing-subscriber = { version = "0.3.23", features = ["ansi", "json", "env-filter"] }
+rand = "0.10.5"
+tracing-subscriber = { version = "0.3.24", features = ["ansi", "json", "env-filter"] }
 
 anyhow.workspace = true
 axum.workspace = true
