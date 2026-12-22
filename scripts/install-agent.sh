@@ -63,6 +63,7 @@ resolve_asset() {
 
 	case "$arch" in
 	x86_64 | amd64) arch="x86_64" ;;
+	arm64 | aarch64) arch="aarch64" ;;
 	*) die "unsupported architecture: $arch" ;;
 	esac
 
