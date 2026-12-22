@@ -58,12 +58,12 @@ runs:
         targets: ${{ inputs.target }}
 
     - uses: xyzzylabs/setup-zig@v1
-      if: inputs.target == 'x86_64-unknown-linux-musl'
+      if: contains(inputs.target, 'unknown-linux-musl')
       with:
         version: 0.16.0
 
     - name: Install cargo-zigbuild
-      if: inputs.target == 'x86_64-unknown-linux-musl'
+      if: contains(inputs.target, 'unknown-linux-musl')
       shell: bash
       run: cargo install cargo-zigbuild
 
@@ -72,8 +72,8 @@ runs:
     - name: Build
       shell: bash
       run: |
-        if [ "${{ inputs.target }}" = "x86_64-unknown-linux-musl" ]; then
-          cargo zigbuild -p "${{ inputs.name }}" --release --target x86_64-unknown-linux-musl
+        if [[ "${{ inputs.target }}" == *unknown-linux-musl ]]; then
+          cargo zigbuild -p "${{ inputs.name }}" --release --target ${{ inputs.target }}
         else
           cargo build -p "${{ inputs.name }}" --release --target "${{ inputs.target }}"
         fi
