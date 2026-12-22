@@ -11,6 +11,10 @@ if [[ -n "$TARGET" ]]; then
 		os="linux"
 		arch="x86_64"
 		;;
+	aarch64-unknown-linux-musl)
+		os="linux"
+		arch="aarch64"
+		;;
 	aarch64-apple-darwin)
 		os="darwin"
 		arch="aarch64"
