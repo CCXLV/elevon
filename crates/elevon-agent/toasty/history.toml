@@ -4,3 +4,8 @@ version = 1
 id = 783461861875546558
 name = "20261207_025240_migration.sql"
 snapshot_name = "20261207_025240_snapshot.toml"
+
+[[migrations]]
+id = 9136927883699608217
+name = "20261223_132716_migration.sql"
+snapshot_name = "20261223_132716_snapshot.toml"
