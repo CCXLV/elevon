@@ -8,10 +8,17 @@ use serde::{Deserialize, Deserializer};
 
 use crate::config::env::EnvConfig;
 
-#[derive(Debug, Default, Clone, Deserialize)]
+fn default_replicas() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub role: AppRole,
+
+    #[serde(default = "default_replicas")]
+    pub replicas: usize,
 
     pub cmd: Option<String>,
 
@@ -23,6 +30,20 @@ pub struct AppConfig {
 
     #[serde(skip)]
     pub tls: Option<TlsConfig>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            role: AppRole::default(),
+            replicas: default_replicas(),
+            cmd: None,
+            runtime: None,
+            env: None,
+            healthcheck: AppHealthCheckConfig::default(),
+            tls: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
