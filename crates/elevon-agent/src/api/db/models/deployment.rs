@@ -341,6 +341,7 @@ pub struct DeploymentOption {
 
 #[derive(Debug, Default, toasty::Embed)]
 pub struct DeploymentRuntimeOptions {
+    pub replicas: usize,
     /// Comma separated string
     pub cmd: Option<String>,
     pub restart: Option<String>,
@@ -352,6 +353,7 @@ pub struct DeploymentRuntimeOptions {
 impl From<&AppRuntimeOptions> for DeploymentRuntimeOptions {
     fn from(value: &AppRuntimeOptions) -> Self {
         Self {
+            replicas: value.replicas,
             cmd: value.cmd.clone().map(|c| c.join(",")),
             restart: value.restart.as_ref().map(ToString::to_string),
             memory_limit: value.memory_limit,
@@ -364,6 +366,7 @@ impl From<&AppRuntimeOptions> for DeploymentRuntimeOptions {
 impl From<&DeploymentRuntimeOptions> for AppRuntimeOptions {
     fn from(value: &DeploymentRuntimeOptions) -> Self {
         Self {
+            replicas: value.replicas,
             cmd: value
                 .cmd
                 .clone()

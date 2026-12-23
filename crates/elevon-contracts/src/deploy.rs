@@ -130,14 +130,28 @@ pub enum AppRole {
     Worker,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppRuntimeOptions {
+    pub replicas: usize,
     pub cmd: Option<Vec<String>>,
     pub restart: Option<RestartPolicyNameEnum>,
     pub memory_limit: Option<i64>,
     pub cpu_limit: Option<i64>,
     pub network: Option<String>,
+}
+
+impl Default for AppRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            replicas: 1,
+            cmd: None,
+            restart: None,
+            memory_limit: None,
+            cpu_limit: None,
+            network: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
