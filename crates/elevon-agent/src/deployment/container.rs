@@ -145,8 +145,14 @@ pub(super) async fn create_container(
         ..Default::default()
     });
 
+    let labels = HashMap::from([
+        ("elevon.app_id".to_owned(), deployment.app_id.to_string()),
+        ("elevon.deployment_id".to_owned(), deployment.id.to_string()),
+    ]);
+
     let config = ContainerCreateBody {
         image: Some(app_config.image_ref.clone()),
+        labels: Some(labels),
         cmd: app_config.runtime_options.cmd.clone(),
         env: Some(app_env),
         host_config,
