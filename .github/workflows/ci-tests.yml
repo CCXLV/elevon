@@ -55,6 +55,41 @@ jobs:
 
           echo "rust=false" >> "$GITHUB_OUTPUT"
 
+  checks:
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check
+        run: cargo check --workspace --all-features
+      - name: cargo fmt
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-features
+
+  deploy-tests:
+    needs: [changes, checks]
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: docker compose up -d --build
+      - name: elevon-deploy tests
+        run: cargo test -p elevon-deploy --all-targets --all-features
+      - name: Workspace tests
+        run: cargo test --workspace --exclude elevon-deploy elevon-agent --all-targets --all-features
+
   rust-checks:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
