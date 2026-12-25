@@ -84,6 +84,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - run: docker compose up -d --build
       - name: elevon-deploy tests
         run: cargo test -p elevon-deploy --all-targets --all-features
       - name: Workspace tests
