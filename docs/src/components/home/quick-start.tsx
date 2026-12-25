@@ -26,6 +26,7 @@ export function QuickStart() {
             <div className="mb-3 flex flex-wrap items-center gap-2">
               <p className="text-sm font-medium text-fd-foreground">Agent</p>
               <PlatformBadge>Linux x86_64</PlatformBadge>
+              <PlatformBadge>Linux aarch64</PlatformBadge>
             </div>
             <CopyableCode text="curl -fsSL https://elevon.ccxlv.dev/get/agent.sh | sudo bash" />
           </div>
