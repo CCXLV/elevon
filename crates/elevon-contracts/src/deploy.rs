@@ -133,7 +133,6 @@ pub enum AppRole {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppRuntimeOptions {
-    pub replicas: usize,
     pub cmd: Option<Vec<String>>,
     pub restart: Option<RestartPolicyNameEnum>,
     pub memory_limit: Option<i64>,
@@ -144,7 +143,6 @@ pub struct AppRuntimeOptions {
 impl Default for AppRuntimeOptions {
     fn default() -> Self {
         Self {
-            replicas: 1,
             cmd: None,
             restart: None,
             memory_limit: None,
@@ -207,6 +205,7 @@ pub struct AppPayload {
     pub name: String,
     pub keep_releases: u8,
     pub role: AppRole,
+    pub replicas: usize,
     pub runtime_options: AppRuntimeOptions,
     pub healthcheck: AppHealthCheckConfig,
     pub routing: Option<AppRoutingPayload>,

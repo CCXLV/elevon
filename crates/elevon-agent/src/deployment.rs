@@ -166,6 +166,7 @@ impl DeploymentService {
             image_ref: deployment.image_ref.clone(),
             keep_releases: app.keep_releases,
             role,
+            replicas: options.replicas,
             runtime_options: AppRuntimeOptions::from(&options.runtime),
             healthcheck: AppHealthCheckConfig::from(&options.healthcheck),
             routing,

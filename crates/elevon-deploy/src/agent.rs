@@ -149,7 +149,6 @@ pub fn prepare_apps_deploy_payload(
             let runtime_config = cfg.runtime.clone().unwrap_or_default();
 
             let runtime_options = AppRuntimeOptions {
-                replicas: cfg.replicas,
                 cmd,
                 restart: Some(runtime_config.restart),
                 cpu_limit: runtime_config.cpu.as_ref().map(|c| c.nano_cpus()),
@@ -177,6 +176,7 @@ pub fn prepare_apps_deploy_payload(
                 project: config.name.clone(),
                 name: name.to_string(),
                 role: cfg.role.clone(),
+                replicas: cfg.replicas,
                 healthcheck: cfg.healthcheck.clone(),
                 keep_releases: config
                     .keep_releases

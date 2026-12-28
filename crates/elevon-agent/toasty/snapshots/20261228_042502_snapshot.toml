@@ -27,7 +27,7 @@ storage_ty = { Enum = { name = "app_role_db", variants = [{ name = "web" }, { na
 
 [[schema.tables.columns]]
 id = { table = 0, index = 3 }
-name = "runtime_replicas"
+name = "replicas"
 ty = "U64"
 storage_ty = { UnsignedInteger = 8 }
 
