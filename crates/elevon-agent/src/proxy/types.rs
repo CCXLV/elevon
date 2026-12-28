@@ -1,4 +1,5 @@
 use std::{
+    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -6,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use elevon_contracts::deploy::AppRoutingPayload;
+use elevon_contracts::deploy::config::StaticRoutingConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::api::db::models::DeploymentStatus;
@@ -24,7 +25,20 @@ pub struct DeployAppData {
     pub deployment_id: String,
     pub status: DeploymentStatus,
     pub container_id: Option<String>,
-    pub routing: Option<AppRoutingPayload>,
+    pub routing: Option<ProxyRouting>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyRouting {
+    pub domain: String,
+    pub path_prefix: Option<String>,
+    pub target: ProxyTarget,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ProxyTarget {
+    Server(Vec<SocketAddr>),
+    Static(StaticRoutingConfig),
 }
 
 #[derive(Debug, Clone, Default)]

@@ -132,17 +132,17 @@ impl DeploymentService {
             AppRoleDb::Worker => AppRole::Worker,
         };
 
-        let routing = deployment.routing.as_ref().map(|r| r.for_deployment());
-
         if role == AppRole::Web
-            && routing
+            && deployment
+                .routing
                 .as_ref()
                 .is_some_and(|r| r.config.port().is_none() && r.config.static_config().is_none())
         {
             bail!("Cannot roll back web deployment: original container port is unavailable");
         }
 
-        let vars = if routing
+        let vars = if deployment
+            .routing
             .as_ref()
             .is_some_and(|r| r.config.static_config().is_none())
         {
@@ -169,7 +169,7 @@ impl DeploymentService {
             replicas: options.replicas,
             runtime_options: AppRuntimeOptions::from(&options.runtime),
             healthcheck: AppHealthCheckConfig::from(&options.healthcheck),
-            routing,
+            routing: deployment.routing.as_ref().map(AppRoutingPayload::from),
             vars,
         };
 
@@ -478,17 +478,14 @@ async fn activate_deployment(
 
         let mut routing = deployment.routing.clone();
 
-        if let (Some(routing), Some(new_port)) = (&mut routing, new_port) {
+        if let Some(routing) = &mut routing {
             let internal_port = match &routing.config {
                 DeploymentRoutingConfig::ServerRouting(cfg) => cfg.internal_port,
                 _ => 0,
             };
 
-            routing.config = DeploymentRoutingConfig::ServerRouting(DeploymentServerRouting {
-                // TODO: Need to use the current one or just not touch it
-                internal_port,
-                exposed_port: new_port,
-            });
+            routing.config =
+                DeploymentRoutingConfig::ServerRouting(DeploymentServerRouting { internal_port });
         }
 
         deployment
