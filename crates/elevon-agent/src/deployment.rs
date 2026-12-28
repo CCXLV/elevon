@@ -39,7 +39,7 @@ use crate::{
         state::SharedApiState,
         stream::{StreamSender, emit},
     },
-    proxy::types::{AgentEvent, DeployAppData},
+    proxy::types::{AgentEvent, DeployAppData, ProxyRouting},
     socket::Socket,
 };
 
@@ -177,11 +177,10 @@ impl DeploymentService {
     }
 }
 
-fn find_free_port() -> Option<u16> {
+fn find_free_port(ports: &HashSet<u16>) -> Option<u16> {
     for port in 3334..=9998 {
-        match elevon_http::check_port(port) {
-            Some(p) => return Some(p),
-            None => continue,
+        if !ports.contains(&port) && elevon_http::check_port(port).is_some() {
+            return Some(port);
         }
     }
     None
@@ -189,7 +188,7 @@ fn find_free_port() -> Option<u16> {
 
 async fn get_free_port() -> Result<u16> {
     let mut ports = ALLOCATED_PORTS.write().await;
-    let port = find_free_port().ok_or_else(|| anyhow::anyhow!("No free port found"))?;
+    let port = find_free_port(&ports).ok_or_else(|| anyhow::anyhow!("No free port found"))?;
 
     ports.insert(port);
 
@@ -203,8 +202,8 @@ async fn clear_port(port: &u16) {
 
 #[derive(Debug, Default)]
 struct DeploymentResources {
-    port: Option<u16>,
-    container_id: Option<String>,
+    ports: Vec<u16>,
+    container_ids: Vec<String>,
 }
 
 struct ActionState<'a> {
@@ -448,6 +447,8 @@ async fn activate_deployment(
         .as_ref()
         .and_then(|routing| routing.config.static_config());
 
+    let mut proxy_routing: Option<ProxyRouting> = None;
+
     if let Some(static_config) = static_config {
         let mut routing = deployment.routing.clone();
 
@@ -462,19 +463,23 @@ async fn activate_deployment(
             .exec(&mut db)
             .await?;
     } else {
+        let mut allocated_ports: Vec<u16> = Vec::new();
+
         let new_port = match app_config.role {
             AppRole::Web => Some(get_free_port().await?),
             _ => None,
         };
 
-        resources.port = new_port;
+        if let Some(port) = new_port {
+            resources.ports.push(port);
+        }
 
         let container_id =
             container::create_container(action_state, deployment, app_config, &app_vars, new_port)
                 .await
                 .context("Failed to create container")?;
 
-        resources.container_id = Some(container_id.clone());
+        resources.container_ids.push(container_id.clone());
 
         let mut routing = deployment.routing.clone();
 
@@ -490,7 +495,7 @@ async fn activate_deployment(
 
         deployment
             .update()
-            .container_id(container_id.clone())
+            // .container_id(container_id.clone())
             .routing(routing)
             .exec(&mut db)
             .await?;
@@ -513,7 +518,7 @@ async fn activate_deployment(
             .await?;
     }
 
-    send_upsert(service, action_state, deployment)
+    send_upsert(service, action_state, deployment, proxy_routing)
         .await
         .context("Failed to send upsert request")?;
 
@@ -565,6 +570,7 @@ async fn send_upsert(
     service: &DeploymentService,
     action_state: &ActionState<'_>,
     deployment: &Deployment,
+    routing: Option<ProxyRouting>,
 ) -> Result<()> {
     if deployment.routing.is_some() {
         emit(
@@ -580,9 +586,9 @@ async fn send_upsert(
     let app_data = DeployAppData {
         app_id: deployment.app_id.to_string(),
         deployment_id: deployment.id.to_string(),
-        container_id: deployment.container_id.clone(),
+        // container_id: deployment.container_id.clone(),
         status: DeploymentStatus::Active,
-        routing: deployment.routing.as_ref().map(|r| r.for_proxy()),
+        routing,
     };
 
     service
@@ -631,15 +637,15 @@ async fn prune_old_releases(
             continue;
         }
 
-        if let Some(container_id) = &old_dep.container_id {
-            match docker.inspect_container(container_id, None).await {
-                Ok(_) => continue,
-                Err(bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404, ..
-                }) => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
+        // if let Some(container_id) = &old_dep.container_id {
+        //     match docker.inspect_container(container_id, None).await {
+        //         Ok(_) => continue,
+        //         Err(bollard::errors::Error::DockerResponseServerError {
+        //             status_code: 404, ..
+        //         }) => {}
+        //         Err(err) => return Err(err.into()),
+        //     }
+        // }
 
         let dir = AgentPath::AppDeploymentDir(app_id.to_string(), old_dep.id.to_string()).resolve();
         if dir.exists() {
@@ -682,7 +688,7 @@ async fn handle_static_app_deployment(
 
     let container = docker.create_container(Some(options), config).await?;
 
-    resources.container_id = Some(container.id.to_string());
+    resources.container_ids.push(container.id.to_string());
 
     let downlod_options = DownloadFromContainerOptions {
         path: static_config.directory.to_string(),
@@ -711,7 +717,9 @@ async fn handle_static_app_deployment(
         .await?;
 
     // Resetting after removal so other failure won't try to remove already removed container
-    resources.container_id = None;
+    resources
+        .container_ids
+        .retain(|id| id != container.id.as_str());
 
     Ok(())
 }

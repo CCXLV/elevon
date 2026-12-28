@@ -47,7 +47,6 @@ struct AppEntry {
 impl From<&DeployAppData> for AppEntry {
     fn from(value: &DeployAppData) -> Self {
         let runtime = Arc::new(BackendRuntime {
-            container_id: value.container_id.clone(),
             ..Default::default()
         });
 
@@ -605,7 +604,6 @@ mod tests {
                 app_id: "none".to_string(),
                 deployment_id: "none".to_string(),
                 status: DeploymentStatus::Active,
-                container_id: Some("none".to_string()),
                 routing: Some(server_proxy_routing("test.com", None)),
             })
             .unwrap();
@@ -615,7 +613,6 @@ mod tests {
                 app_id: "test".to_string(),
                 deployment_id: "test".to_string(),
                 status: DeploymentStatus::Active,
-                container_id: Some("test".to_string()),
                 routing: Some(server_proxy_routing("test.com", Some("/test"))),
             })
             .unwrap();
@@ -625,7 +622,6 @@ mod tests {
                 app_id: "testing".to_string(),
                 deployment_id: "testing".to_string(),
                 status: DeploymentStatus::Active,
-                container_id: Some("testing".to_string()),
                 routing: Some(server_proxy_routing("test.com", Some("/testing"))),
             })
             .unwrap();
@@ -635,7 +631,6 @@ mod tests {
                 app_id: "testing-api".to_string(),
                 deployment_id: "testing-api".to_string(),
                 status: DeploymentStatus::Active,
-                container_id: Some("testing-api".to_string()),
                 routing: Some(server_proxy_routing("test.com", Some("/testing/api"))),
             })
             .unwrap();
@@ -718,7 +713,6 @@ mod tests {
                 app_id: "app".to_string(),
                 deployment_id: "dep_1".to_string(),
                 status: DeploymentStatus::Active,
-                container_id: None,
                 routing: Some(server_proxy_routing("test.com", Some("/api"))),
             })
             .unwrap();
@@ -728,7 +722,6 @@ mod tests {
                 app_id: "app".to_string(),
                 deployment_id: "dep_2".to_string(),
                 status: DeploymentStatus::Active,
-                container_id: None,
                 routing: Some(server_proxy_routing("test.com", Some("/api"))),
             })
             .unwrap();

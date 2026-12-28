@@ -103,10 +103,7 @@ impl ApiState {
                 .status()
                 .eq(DeploymentStatus::Active)
                 // Include interrupted drains that may still need container cleanup
-                .or(Deployment::fields()
-                    .status()
-                    .eq(DeploymentStatus::Drained)
-                    .and(Deployment::fields().container_id().is_some()))
+                .or(Deployment::fields().status().eq(DeploymentStatus::Drained))
                 .or(Deployment::fields().status().eq(DeploymentStatus::Draining)),
         )
         .include(Deployment::fields().app())
@@ -178,7 +175,8 @@ impl ApiState {
             };
 
             if deployment.status != DeploymentStatus::Active {
-                self.drain_interrupted_drains(&mut deployment).await?;
+                // TODO: Use replica infos from above to drain containers
+                // self.drain_interrupted_drains(&mut deployment).await?;
                 tracing::info!(%deployment_id, "Finished cleaning up an interrupted drain");
                 continue;
             }
@@ -207,7 +205,6 @@ impl ApiState {
                 app_id: deployment.app_id.to_string(),
                 deployment_id,
                 status: deployment_status,
-                container_id: deployment.container_id.clone(),
                 routing: proxy_routing,
             };
 
@@ -217,39 +214,39 @@ impl ApiState {
         Ok(apps)
     }
 
-    pub async fn drain_interrupted_drains(&self, deployment: &mut Deployment) -> Result<()> {
-        if let Some(container_id) = deployment.container_id.as_deref() {
-            let mut should_skip_removal = false;
-
-            if let Err(err) = self.docker.stop_container(container_id, None).await {
-                if !should_ignore_removal_failure(&err) {
-                    tracing::warn!(%err, "Failed to drain a container");
-                    bail!("Failed to stop the container");
-                } else {
-                    should_skip_removal = true;
-                }
-            }
-
-            if !should_skip_removal
-                && let Err(err) = self.docker.remove_container(container_id, None).await
-                && !should_ignore_removal_failure(&err)
-            {
-                tracing::warn!(%err, "Failed to remove container");
-                bail!("Failed to remove the container");
-            }
-        }
-
-        // Currently we are only syncing the status, meaning
-        // if it were meant to be pruned, it will be pruned in the next deployment cycle.
-        deployment
-            .update()
-            .container_id(None)
-            .status(DeploymentStatus::Drained)
-            .exec(&mut self.db.get())
-            .await?;
-
-        Ok(())
-    }
+    //     pub async fn drain_interrupted_drains(&self, deployment: &mut Deployment) -> Result<()> {
+    //         if let Some(container_id) = deployment.container_id.as_deref() {
+    //             let mut should_skip_removal = false;
+    //
+    //             if let Err(err) = self.docker.stop_container(container_id, None).await {
+    //                 if !should_ignore_removal_failure(&err) {
+    //                     tracing::warn!(%err, "Failed to drain a container");
+    //                     bail!("Failed to stop the container");
+    //                 } else {
+    //                     should_skip_removal = true;
+    //                 }
+    //             }
+    //
+    //             if !should_skip_removal
+    //                 && let Err(err) = self.docker.remove_container(container_id, None).await
+    //                 && !should_ignore_removal_failure(&err)
+    //             {
+    //                 tracing::warn!(%err, "Failed to remove container");
+    //                 bail!("Failed to remove the container");
+    //             }
+    //         }
+    //
+    //         // Currently we are only syncing the status, meaning
+    //         // if it were meant to be pruned, it will be pruned in the next deployment cycle.
+    //         deployment
+    //             .update()
+    //             .container_id(None)
+    //             .status(DeploymentStatus::Drained)
+    //             .exec(&mut self.db.get())
+    //             .await?;
+    //
+    //         Ok(())
+    //     }
 }
 
 fn should_ignore_removal_failure(err: &bollard::errors::Error) -> bool {

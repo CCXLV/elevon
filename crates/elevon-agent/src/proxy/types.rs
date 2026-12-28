@@ -24,7 +24,6 @@ pub struct DeployAppData {
     pub app_id: String,
     pub deployment_id: String,
     pub status: DeploymentStatus,
-    pub container_id: Option<String>,
     pub routing: Option<ProxyRouting>,
 }
 
@@ -43,7 +42,6 @@ pub enum ProxyTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct BackendRuntime {
-    pub container_id: Option<String>,
     pub inflight: Arc<AtomicUsize>,
     pub drain_started_at: Arc<Mutex<Option<Instant>>>,
 }

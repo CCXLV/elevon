@@ -28,9 +28,6 @@ pub struct Deployment {
     #[index]
     pub image_ref: String,
 
-    #[index]
-    pub container_id: Option<String>,
-
     pub routing: Option<DeploymentRouting>,
 
     #[default(DeploymentStatus::Pending)]
@@ -266,7 +263,6 @@ impl From<DeploymentRoutingConfig> for AppRoutingConfigPayload {
 pub struct DeploymentTabled {
     pub id: String,
     pub app: String,
-    pub container_id: String,
     pub domain: String,
     pub port: String,
     pub status: String,
@@ -284,11 +280,7 @@ impl TabledView for Deployment {
         Self::TabledType {
             id: self.id.to_string(),
             app: app_name,
-            container_id: self
-                .container_id
-                .as_deref()
-                .map(|s| s[..12.min(s.len())].to_string())
-                .unwrap_or_else(Self::default_value),
+
             domain: self
                 .routing
                 .clone()

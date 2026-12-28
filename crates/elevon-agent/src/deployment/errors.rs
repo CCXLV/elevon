@@ -64,13 +64,13 @@ async fn cleanup_resources(
         failures.push(format!("Failed to update deployment status: {err:#}"));
     }
 
-    if let Some(port) = resources.port {
-        clear_port(&port).await;
-
-        resources.port = None;
+    for port in &resources.ports {
+        clear_port(port).await;
     }
 
-    if let Some(container_id) = resources.container_id.as_ref() {
+    resources.ports = Vec::new();
+
+    for container_id in &resources.container_ids {
         let options = RemoveContainerOptions {
             force: true,
             ..Default::default()
@@ -82,10 +82,10 @@ async fn cleanup_resources(
             .await
         {
             failures.push(format!("Failed to remove container: {err:#}"));
-        } else {
-            resources.container_id = None;
         }
     }
+
+    resources.container_ids = Vec::new();
 
     failures
 }

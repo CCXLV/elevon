@@ -87,7 +87,7 @@ async fn local_drain_app(
     let mut deployment = Deployment::get_by_id(&mut state.db.get(), deployment_id).await?;
 
     // Successfully drained, return success
-    if deployment.status == DeploymentStatus::Drained && deployment.container_id.is_none() {
+    if deployment.status == DeploymentStatus::Drained {
         return Ok(());
     }
 
@@ -99,7 +99,8 @@ async fn local_drain_app(
         ));
     }
 
-    state.drain_interrupted_drains(&mut deployment).await?;
+    // TODO: Fix
+    // state.drain_interrupted_drains(&mut deployment).await?;
 
     Ok(())
 }
