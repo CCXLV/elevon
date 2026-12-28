@@ -1,16 +1,18 @@
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use bollard::query_parameters::RemoveContainerOptions;
+use elevon_contracts::deploy::config::StaticRoutingConfig;
 use elevon_fs::agent::{AgentPath, AppEnvOptions, remove_app_files};
 use tokio::sync::RwLock;
 
 use crate::api::db::AgentDb;
 use crate::api::db::models::deployment::DeploymentRoutingConfig;
 use crate::api::db::models::{Deployment, DeploymentStatus};
-use crate::deployment::container::check_container_state;
+use crate::deployment::container::check_containers_on_startup;
 use crate::env::ElevonEnv;
-use crate::proxy::types::DeployAppData;
+use crate::proxy::types::{DeployAppData, ProxyTarget};
 use crate::socket::{Socket, SocketType};
 
 pub type SharedApiState = Arc<ApiState>;
@@ -111,22 +113,68 @@ impl ApiState {
         .exec(&mut db)
         .await?;
 
-        let mut routes: Vec<DeployAppData> = Vec::new();
+        let mut apps: Vec<DeployAppData> = Vec::new();
 
         for mut deployment in deployments {
             let deployment_id = deployment.id.to_string();
-            let container_id = deployment.container_id.as_ref();
-            let is_static_deployment = deployment
-                .routing
-                .as_ref()
-                .is_some_and(|r| matches!(r.config, DeploymentRoutingConfig::StaticRouting(_)));
 
-            let container_status = match (container_id, is_static_deployment) {
-                (Some(container_id), false) => {
-                    check_container_state(&self.docker, container_id, false).await
+            let static_routing_config = deployment.routing.as_ref().and_then(|r| match &r.config {
+                DeploymentRoutingConfig::StaticRouting(config) => Some(config),
+                _ => None,
+            });
+
+            let (deployment_status, proxy_target) = match static_routing_config {
+                Some(static_config) => (
+                    deployment.status.clone(),
+                    Some(ProxyTarget::Static(StaticRoutingConfig::from(
+                        static_config.clone(),
+                    ))),
+                ),
+                None => {
+                    let internal_port = deployment.routing.as_ref().and_then(|r| match &r.config {
+                        DeploymentRoutingConfig::ServerRouting(server_config) => {
+                            Some(server_config.internal_port)
+                        }
+                        _ => None,
+                    });
+
+                    let replica_infos =
+                        check_containers_on_startup(&self.docker, &deployment_id, internal_port)
+                            .await?;
+
+                    let mut targets: Vec<SocketAddr> = Vec::new();
+
+                    for (index, replica) in replica_infos.iter().enumerate() {
+                        if replica.state != DeploymentStatus::Active {
+                            tracing::warn!(%deployment_id, "Replica {} is not running, state: {}", index+1, replica.state);
+                        } else {
+                            if let Some(exposed_port) = replica.exposed_port {
+                                targets.push(SocketAddr::new(
+                                    std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                                    exposed_port,
+                                ));
+                            }
+                        }
+                    }
+
+                    let at_least_one_is_active = replica_infos
+                        .iter()
+                        .any(|r| r.state == DeploymentStatus::Active);
+
+                    let status = if at_least_one_is_active {
+                        DeploymentStatus::Active
+                    } else {
+                        DeploymentStatus::Drained
+                    };
+
+                    let proxy_target = if targets.len() > 0 {
+                        Some(ProxyTarget::Server(targets))
+                    } else {
+                        None
+                    };
+
+                    (status, proxy_target)
                 }
-                (None, true) => deployment.status.clone(),
-                _ => DeploymentStatus::Failed,
             };
 
             if deployment.status != DeploymentStatus::Active {
@@ -135,34 +183,38 @@ impl ApiState {
                 continue;
             }
 
-            if container_status != DeploymentStatus::Active {
+            if deployment_status != DeploymentStatus::Active {
                 tracing::warn!(
                     %deployment_id,
-                    %container_status,
+                    %deployment_status,
                     "Found an active deployment with non-running container, skipping..."
                 );
 
                 deployment
                     .update()
-                    .status(container_status)
+                    .status(deployment_status)
                     .exec(&mut db)
                     .await?;
 
                 continue;
             }
 
+            let proxy_routing = proxy_target
+                .map(|t| deployment.routing.as_ref().map(|r| r.to_proxy_routing(t)))
+                .flatten();
+
             let route_config = DeployAppData {
                 app_id: deployment.app_id.to_string(),
                 deployment_id,
-                status: container_status,
+                status: deployment_status,
                 container_id: deployment.container_id.clone(),
-                routing: deployment.routing.as_ref().map(|r| r.for_proxy()),
+                routing: proxy_routing,
             };
 
-            routes.push(route_config);
+            apps.push(route_config);
         }
 
-        Ok(routes)
+        Ok(apps)
     }
 
     pub async fn drain_interrupted_drains(&self, deployment: &mut Deployment) -> Result<()> {

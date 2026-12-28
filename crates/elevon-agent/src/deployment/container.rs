@@ -9,10 +9,13 @@ use anyhow::{Context, Result, bail};
 use bollard::{
     auth::DockerCredentials,
     plugin::{
-        ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, HealthStatusEnum,
-        HostConfig, PortBinding, PortMap, RestartPolicy,
+        ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum,
+        ContainerSummaryStateEnum, HealthStatusEnum, HostConfig, PortBinding, PortMap,
+        PortSummaryTypeEnum, RestartPolicy,
     },
-    query_parameters::{CreateContainerOptionsBuilder, CreateImageOptionsBuilder},
+    query_parameters::{
+        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptions,
+    },
 };
 use elevon_contracts::deploy::{
     AppPayload, AppRoutingConfigTrait, RegistryVars, StreamEvent, config::AppHealthCheckConfig,
@@ -26,6 +29,9 @@ use crate::api::{
 };
 
 use super::ActionState;
+
+pub const LABEL_APP_ID: &'static str = "elevon.app_id";
+pub const LABEL_DEPLOYMENT_ID: &'static str = "elevon.deployment_id";
 
 pub(super) async fn pull_image(
     action_state: &ActionState<'_>,
@@ -146,8 +152,8 @@ pub(super) async fn create_container(
     });
 
     let labels = HashMap::from([
-        ("elevon.app_id".to_owned(), deployment.app_id.to_string()),
-        ("elevon.deployment_id".to_owned(), deployment.id.to_string()),
+        (LABEL_APP_ID.to_owned(), deployment.app_id.to_string()),
+        (LABEL_DEPLOYMENT_ID.to_owned(), deployment.id.to_string()),
     ]);
 
     let config = ContainerCreateBody {
@@ -193,36 +199,71 @@ pub(super) async fn check_health(
     Ok(DeploymentStatus::Active)
 }
 
-pub async fn check_container_state(
+pub struct ReplicaInfo {
+    pub container_id: String,
+    pub state: DeploymentStatus,
+    pub exposed_port: Option<u16>,
+}
+
+pub async fn check_containers_on_startup(
     docker: &bollard::Docker,
-    container_id: &str,
-    is_fresh_deployment: bool,
-) -> DeploymentStatus {
-    let Ok(container) = docker.inspect_container(container_id, None).await else {
-        return DeploymentStatus::Failed;
-    };
+    deployment_id: &str,
+    internal_port: Option<u16>,
+) -> Result<Vec<ReplicaInfo>> {
+    let filters = HashMap::from([(
+        "label".to_owned(),
+        vec![format!("{LABEL_DEPLOYMENT_ID}={deployment_id}")],
+    )]);
 
-    let Some(state) = container.state else {
-        return DeploymentStatus::Failed;
-    };
-    let Some(status) = state.status else {
-        return DeploymentStatus::Failed;
-    };
+    let containers = docker
+        .list_containers(Some(ListContainersOptions {
+            filters: Some(filters),
+            all: true,
+            ..Default::default()
+        }))
+        .await?;
 
-    if is_fresh_deployment {
-        return match status {
-            ContainerStateStatusEnum::RUNNING => DeploymentStatus::Active,
-            _ => DeploymentStatus::Failed,
+    let mut replicas: Vec<ReplicaInfo> = Vec::new();
+
+    for container in containers {
+        let container_id = container.id.context("Listed container has no ID")?;
+        let exposed_port = internal_port.and_then(|internal_p| {
+            container.ports.as_deref().and_then(|ports| {
+                ports
+                    .iter()
+                    .find(|port| {
+                        port.private_port == internal_p
+                            && port.typ == Some(PortSummaryTypeEnum::TCP)
+                    })
+                    .and_then(|port| port.public_port)
+            })
+        });
+
+        let mut replica_info = ReplicaInfo {
+            container_id,
+            state: DeploymentStatus::Failed,
+            exposed_port,
         };
+
+        let Some(state) = container.state else {
+            replicas.push(replica_info);
+            continue;
+        };
+
+        let container_state = match state {
+            ContainerSummaryStateEnum::RUNNING => DeploymentStatus::Active,
+            ContainerSummaryStateEnum::RESTARTING
+            | ContainerSummaryStateEnum::STOPPING
+            | ContainerSummaryStateEnum::EXITED => DeploymentStatus::Failed,
+            _ => DeploymentStatus::Drained,
+        };
+
+        replica_info.state = container_state;
+
+        replicas.push(replica_info);
     }
 
-    match status {
-        ContainerStateStatusEnum::RUNNING => DeploymentStatus::Active,
-        ContainerStateStatusEnum::RESTARTING
-        | ContainerStateStatusEnum::STOPPING
-        | ContainerStateStatusEnum::EXITED => DeploymentStatus::Failed,
-        _ => DeploymentStatus::Drained,
-    }
+    Ok(replicas)
 }
 
 async fn check_container_health(

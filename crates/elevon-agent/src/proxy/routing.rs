@@ -7,9 +7,7 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use elevon_contracts::deploy::{
-    AppRoutingConfigPayload, AppRoutingPayload, config::StaticRoutingConfig,
-};
+use elevon_contracts::deploy::config::StaticRoutingConfig;
 use elevon_fs::agent::{AgentPath, get_static_app_file};
 use pingora::{
     lb::{Backend, LoadBalancer, health_check::TcpHealthCheck, selection::RoundRobin},
@@ -26,7 +24,7 @@ use crate::{
             uri_rewrite,
         },
         tls::DynamicCert,
-        types::{BackendRuntime, DeployAppData},
+        types::{BackendRuntime, DeployAppData, ProxyRouting, ProxyTarget},
     },
 };
 
@@ -42,7 +40,7 @@ struct AppEntry {
     app_id: String,
     deployment_id: String,
     status: DeploymentStatus,
-    routing: Option<AppRoutingPayload>,
+    routing: Option<ProxyRouting>,
     runtime: Arc<BackendRuntime>,
 }
 
@@ -201,10 +199,7 @@ impl ProxyRegistry {
         Box::new(HttpPeer::new(addr, false, String::new()))
     }
 
-    fn check_deployment<'a>(
-        &self,
-        app: &'a DeployAppData,
-    ) -> Result<Option<&'a AppRoutingPayload>> {
+    fn check_deployment<'a>(&self, app: &'a DeployAppData) -> Result<Option<&'a ProxyRouting>> {
         let Some(routing) = app.routing.as_ref() else {
             return Ok(None);
         };
@@ -236,11 +231,7 @@ impl DomainRegistry {
         Self(ArcSwap::from_pointee(HashMap::new()))
     }
 
-    fn rebuild_on_insert(
-        &self,
-        app_entry: Arc<AppEntry>,
-        routing: AppRoutingPayload,
-    ) -> Result<()> {
+    fn rebuild_on_insert(&self, app_entry: Arc<AppEntry>, routing: ProxyRouting) -> Result<()> {
         let domain = routing.domain.clone();
         let current = self.0.load();
         let table = current.get(&domain).cloned().unwrap_or_default();
@@ -386,15 +377,14 @@ trait RouteTargetBuild: Sized {
     fn build_target(self) -> Result<RouteTarget>;
 }
 
-impl RouteTargetBuild for AppRoutingConfigPayload {
+impl RouteTargetBuild for ProxyTarget {
     fn build_target(self) -> Result<RouteTarget> {
         match self {
-            AppRoutingConfigPayload::Server(port) => {
-                let new_addr = SocketAddr::from(([127, 0, 0, 1], port));
-                let target = ServerRoute::build(vec![new_addr])?;
+            ProxyTarget::Server(addrs) => {
+                let target = ServerRoute::build(addrs)?;
                 Ok(RouteTarget::Server(target))
             }
-            AppRoutingConfigPayload::Static(config) => {
+            ProxyTarget::Static(config) => {
                 let target = StaticRoute::build(config)?;
                 Ok(RouteTarget::Static(target))
             }
@@ -439,10 +429,10 @@ impl DomainRouteTable {
         })
     }
 
-    fn rebuild_on_insert(&self, entry: Arc<AppEntry>, routing: &AppRoutingPayload) -> Result<Self> {
+    fn rebuild_on_insert(&self, entry: Arc<AppEntry>, routing: &ProxyRouting) -> Result<Self> {
         let mut table = self.clone();
 
-        let route_target = routing.config.clone().build_target()?;
+        let route_target = routing.target.clone().build_target()?;
 
         let path_route = PathRoute {
             props: RouteProps {
@@ -581,6 +571,10 @@ impl ProxyHttp for ProxyService {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use crate::proxy::types::ProxyTarget;
+
     use super::*;
 
     fn proxy_registry() -> ProxyRegistry {
@@ -594,6 +588,17 @@ mod tests {
         ProxyRegistry::new(&env)
     }
 
+    fn server_proxy_routing(domain: &str, path_prefix: Option<&str>) -> ProxyRouting {
+        ProxyRouting {
+            domain: domain.to_owned(),
+            path_prefix: path_prefix.map(str::to_owned),
+            target: ProxyTarget::Server(vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                3000,
+            )]),
+        }
+    }
+
     fn populate_test_routes(proxy_registry: &ProxyRegistry) {
         proxy_registry
             .upsert(DeployAppData {
@@ -601,12 +606,7 @@ mod tests {
                 deployment_id: "none".to_string(),
                 status: DeploymentStatus::Active,
                 container_id: Some("none".to_string()),
-                routing: Some(AppRoutingPayload {
-                    domain: "test.com".to_string(),
-                    path_prefix: None,
-                    tls: None,
-                    config: AppRoutingConfigPayload::Server(3000),
-                }),
+                routing: Some(server_proxy_routing("test.com", None)),
             })
             .unwrap();
 
@@ -616,12 +616,7 @@ mod tests {
                 deployment_id: "test".to_string(),
                 status: DeploymentStatus::Active,
                 container_id: Some("test".to_string()),
-                routing: Some(AppRoutingPayload {
-                    domain: "test.com".to_string(),
-                    path_prefix: Some("/test".to_string()),
-                    tls: None,
-                    config: AppRoutingConfigPayload::Server(3000),
-                }),
+                routing: Some(server_proxy_routing("test.com", Some("/test"))),
             })
             .unwrap();
 
@@ -631,12 +626,7 @@ mod tests {
                 deployment_id: "testing".to_string(),
                 status: DeploymentStatus::Active,
                 container_id: Some("testing".to_string()),
-                routing: Some(AppRoutingPayload {
-                    domain: "test.com".to_string(),
-                    path_prefix: Some("/testing".to_string()),
-                    tls: None,
-                    config: AppRoutingConfigPayload::Server(3001),
-                }),
+                routing: Some(server_proxy_routing("test.com", Some("/testing"))),
             })
             .unwrap();
 
@@ -646,12 +636,7 @@ mod tests {
                 deployment_id: "testing-api".to_string(),
                 status: DeploymentStatus::Active,
                 container_id: Some("testing-api".to_string()),
-                routing: Some(AppRoutingPayload {
-                    domain: "test.com".to_string(),
-                    path_prefix: Some("/testing/api".to_string()),
-                    tls: None,
-                    config: AppRoutingConfigPayload::Server(3001),
-                }),
+                routing: Some(server_proxy_routing("test.com", Some("/testing/api"))),
             })
             .unwrap();
     }
@@ -734,12 +719,7 @@ mod tests {
                 deployment_id: "dep_1".to_string(),
                 status: DeploymentStatus::Active,
                 container_id: None,
-                routing: Some(AppRoutingPayload {
-                    domain: "test.com".to_string(),
-                    path_prefix: Some("/api".to_string()),
-                    tls: None,
-                    config: AppRoutingConfigPayload::Server(3000),
-                }),
+                routing: Some(server_proxy_routing("test.com", Some("/api"))),
             })
             .unwrap();
 
@@ -749,12 +729,7 @@ mod tests {
                 deployment_id: "dep_2".to_string(),
                 status: DeploymentStatus::Active,
                 container_id: None,
-                routing: Some(AppRoutingPayload {
-                    domain: "test.com".to_string(),
-                    path_prefix: Some("/api".to_string()),
-                    tls: None,
-                    config: AppRoutingConfigPayload::Server(3001),
-                }),
+                routing: Some(server_proxy_routing("test.com", Some("/api"))),
             })
             .unwrap();
 
