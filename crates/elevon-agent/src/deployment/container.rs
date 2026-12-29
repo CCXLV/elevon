@@ -101,9 +101,10 @@ pub(super) async fn create_container(
     deployment: &Deployment,
     app_config: &AppPayload,
     app_vars: &HashMap<String, String>,
-    new_port: Option<u16>,
+    replica_index: usize,
+    exposed_port: Option<u16>,
 ) -> Result<String> {
-    if let Some(port) = new_port {
+    if let Some(port) = exposed_port {
         emit(
             action_state.tx,
             StreamEvent::log(format!(
@@ -114,7 +115,7 @@ pub(super) async fn create_container(
         .await;
     }
 
-    let container_name = format!("{}-{}", app_config.name, deployment.id);
+    let container_name = format!("{}-{}-{}", app_config.name, deployment.id, replica_index);
     let options = CreateContainerOptionsBuilder::new()
         .name(&container_name)
         .build();
@@ -128,7 +129,7 @@ pub(super) async fn create_container(
 
     if let (Some(internal_port), Some(exposed_port)) = (
         app_config.routing.as_ref().and_then(|r| r.config.port()),
-        new_port,
+        exposed_port,
     ) {
         port_bindings.insert(
             format!("{}/tcp", internal_port),

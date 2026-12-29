@@ -68,7 +68,7 @@ async fn cleanup_resources(
         clear_port(port).await;
     }
 
-    resources.ports = Vec::new();
+    resources.ports.clear();
 
     for container_id in &resources.container_ids {
         let options = RemoveContainerOptions {
@@ -85,7 +85,7 @@ async fn cleanup_resources(
         }
     }
 
-    resources.container_ids = Vec::new();
+    resources.container_ids.clear();
 
     failures
 }

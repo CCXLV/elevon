@@ -4,6 +4,7 @@ mod errors;
 use std::{
     collections::{HashMap, HashSet},
     io::Cursor,
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, LazyLock},
 };
 
@@ -25,7 +26,7 @@ use elevon_fs::agent::{
     remove_app_files,
     tls::write_tls_file,
 };
-use futures_util::stream::StreamExt;
+use futures_util::{future, stream::StreamExt};
 use tar::Archive;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -39,7 +40,7 @@ use crate::{
         state::SharedApiState,
         stream::{StreamSender, emit},
     },
-    proxy::types::{AgentEvent, DeployAppData, ProxyRouting},
+    proxy::types::{AgentEvent, DeployAppData, ProxyRouting, ProxyTarget},
     socket::Socket,
 };
 
@@ -440,6 +441,10 @@ async fn activate_deployment(
     resources: &mut DeploymentResources,
     app_vars: HashMap<String, String>,
 ) -> Result<()> {
+    if app_config.replicas == 0 {
+        bail!("Invalid replica count: 0");
+    }
+
     let mut db = service.db.clone();
 
     let static_config = app_config
@@ -453,6 +458,10 @@ async fn activate_deployment(
         let mut routing = deployment.routing.clone();
 
         if let Some(routing) = &mut routing {
+            proxy_routing = Some(routing.to_proxy_routing(ProxyTarget::Static(
+                StaticRoutingConfig::from(static_config.clone()),
+            )));
+
             routing.config = DeploymentRoutingConfig::StaticRouting(static_config.into());
         }
 
@@ -463,64 +472,145 @@ async fn activate_deployment(
             .exec(&mut db)
             .await?;
     } else {
-        let mut allocated_ports: Vec<u16> = Vec::new();
-
-        let new_port = match app_config.role {
-            AppRole::Web => Some(get_free_port().await?),
-            _ => None,
-        };
-
-        if let Some(port) = new_port {
-            resources.ports.push(port);
-        }
-
-        let container_id =
-            container::create_container(action_state, deployment, app_config, &app_vars, new_port)
-                .await
-                .context("Failed to create container")?;
-
-        resources.container_ids.push(container_id.clone());
-
-        let mut routing = deployment.routing.clone();
-
-        if let Some(routing) = &mut routing {
-            let internal_port = match &routing.config {
-                DeploymentRoutingConfig::ServerRouting(cfg) => cfg.internal_port,
-                _ => 0,
-            };
-
-            routing.config =
-                DeploymentRoutingConfig::ServerRouting(DeploymentServerRouting { internal_port });
-        }
+        handle_server_like_app_run(
+            service,
+            action_state,
+            deployment,
+            app_config,
+            resources,
+            app_vars,
+        )
+        .await?;
 
         deployment
             .update()
-            // .container_id(container_id.clone())
-            .routing(routing)
+            .status(DeploymentStatus::Active)
             .exec(&mut db)
             .await?;
 
-        service
-            .docker
-            .start_container(&container_id, None)
-            .await
-            .context("Failed to start container")?;
-
-        let deployment_status =
-            container::check_health(action_state, &container_id, &app_config.healthcheck)
-                .await
-                .context("Failed to check container health")?;
-
-        deployment
-            .update()
-            .status(deployment_status)
-            .exec(&mut db)
-            .await?;
+        if let Some(routing) = app_config.routing.as_ref() {
+            let proxy_target = ProxyTarget::Server(
+                resources
+                    .ports
+                    .iter()
+                    .map(|port| {
+                        SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), *port)
+                    })
+                    .collect(),
+            );
+            proxy_routing = Some(ProxyRouting {
+                domain: routing.domain.clone(),
+                path_prefix: routing.path_prefix.clone(),
+                target: proxy_target,
+            });
+        }
     }
 
     send_upsert(service, action_state, deployment, proxy_routing)
         .await
         .context("Failed to send upsert request")?;
+
+    Ok(())
+}
+
+async fn handle_server_like_app_run(
+    service: &DeploymentService,
+    action_state: &ActionState<'_>,
+    deployment: &mut Deployment,
+    app_config: &AppPayload,
+    resources: &mut DeploymentResources,
+    app_vars: HashMap<String, String>,
+) -> Result<()> {
+    if app_config.role == AppRole::Web {
+        for _ in 0..app_config.replicas {
+            let port = get_free_port().await?;
+            resources.ports.push(port);
+        }
+    }
+
+    let mut futures = Vec::new();
+
+    for replica_idx in 0..app_config.replicas {
+        let exposed_port = resources.ports.get(replica_idx).copied();
+        futures.push(container::create_container(
+            action_state,
+            deployment,
+            app_config,
+            &app_vars,
+            replica_idx,
+            exposed_port,
+        ));
+    }
+
+    let results = future::join_all(futures).await;
+    let mut errors: Vec<String> = Vec::new();
+
+    for (replica_idx, result) in (0..app_config.replicas).zip(results) {
+        match result {
+            Ok(container_id) => {
+                resources.container_ids.push(container_id);
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "Failed to create a container for '{}' replica: {err}",
+                    replica_idx + 1
+                ));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("Failed to create replicas:\n{}", errors.join("\n"));
+    }
+
+    let mut futures = Vec::new();
+    errors.clear();
+
+    let run = async |id: &str| -> Result<String> {
+        service.docker.start_container(id, None).await?;
+        Ok(id.to_owned())
+    };
+
+    for container_id in &resources.container_ids {
+        futures.push(run(container_id.as_str()));
+    }
+
+    let results = future::join_all(futures).await;
+
+    for (container_id, result) in resources.container_ids.iter().zip(results) {
+        if let Err(err) = result {
+            errors.push(format!("Failed to start a containe {container_id}: {err}"));
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("Failed to start running replicas:\n{}", errors.join("\n"));
+    }
+
+    let mut futures = Vec::new();
+    errors.clear();
+
+    for container_id in &resources.container_ids {
+        futures.push(container::check_health(
+            action_state,
+            &container_id,
+            &app_config.healthcheck,
+        ));
+    }
+
+    let results = future::join_all(futures).await;
+
+    for (container_id, result) in resources.container_ids.iter().zip(results) {
+        if let Err(err) = result {
+            errors.push(format!(
+                "Container {container_id} failed to pass health check: {err}"
+            ));
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("Failed to run replicas:\n{}", errors.join("\n"));
+    }
 
     Ok(())
 }
