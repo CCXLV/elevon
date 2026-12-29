@@ -39,12 +39,12 @@ impl ApiState {
             proxy_socket,
         };
 
-        state.check_running_containers().await?;
+        state.check_pending_deployments().await?;
 
         Ok(state)
     }
 
-    async fn check_running_containers(&self) -> Result<()> {
+    async fn check_pending_deployments(&self) -> Result<()> {
         let mut db = self.db.get();
         let pending =
             Deployment::filter(Deployment::fields().status().eq(DeploymentStatus::Pending))
@@ -91,7 +91,13 @@ impl ApiState {
                 .await?;
         }
 
+        // This is kind of redundant in a way but also makes sense.
+        // When proxy starts it calls `local_deployments_load` which also calls the same function.
+        // So during a fresh start it gets called twice, but if the api gets restarted then,
+        // its not called until the proxy also gets restarted. So calling this here just makes sure
+        // on each part of the agent restart any interrupted drains are cleaned up.
         self.get_running_deployments().await?;
+
         Ok(())
     }
 
@@ -119,6 +125,8 @@ impl ApiState {
                 DeploymentRoutingConfig::StaticRouting(config) => Some(config),
                 _ => None,
             });
+
+            let mut container_ids: Vec<String> = Vec::new();
 
             let (deployment_status, proxy_target) = match static_routing_config {
                 Some(static_config) => (
@@ -152,6 +160,8 @@ impl ApiState {
                                 ));
                             }
                         }
+
+                        container_ids.push(replica.container_id.clone());
                     }
 
                     let at_least_one_is_active = replica_infos
@@ -175,8 +185,8 @@ impl ApiState {
             };
 
             if deployment.status != DeploymentStatus::Active {
-                // TODO: Use replica infos from above to drain containers
-                // self.drain_interrupted_drains(&mut deployment).await?;
+                self.drain_interrupted_drains(&mut deployment, container_ids)
+                    .await?;
                 tracing::info!(%deployment_id, "Finished cleaning up an interrupted drain");
                 continue;
             }
@@ -214,39 +224,42 @@ impl ApiState {
         Ok(apps)
     }
 
-    //     pub async fn drain_interrupted_drains(&self, deployment: &mut Deployment) -> Result<()> {
-    //         if let Some(container_id) = deployment.container_id.as_deref() {
-    //             let mut should_skip_removal = false;
-    //
-    //             if let Err(err) = self.docker.stop_container(container_id, None).await {
-    //                 if !should_ignore_removal_failure(&err) {
-    //                     tracing::warn!(%err, "Failed to drain a container");
-    //                     bail!("Failed to stop the container");
-    //                 } else {
-    //                     should_skip_removal = true;
-    //                 }
-    //             }
-    //
-    //             if !should_skip_removal
-    //                 && let Err(err) = self.docker.remove_container(container_id, None).await
-    //                 && !should_ignore_removal_failure(&err)
-    //             {
-    //                 tracing::warn!(%err, "Failed to remove container");
-    //                 bail!("Failed to remove the container");
-    //             }
-    //         }
-    //
-    //         // Currently we are only syncing the status, meaning
-    //         // if it were meant to be pruned, it will be pruned in the next deployment cycle.
-    //         deployment
-    //             .update()
-    //             .container_id(None)
-    //             .status(DeploymentStatus::Drained)
-    //             .exec(&mut self.db.get())
-    //             .await?;
-    //
-    //         Ok(())
-    //     }
+    pub async fn drain_interrupted_drains(
+        &self,
+        deployment: &mut Deployment,
+        container_ids: Vec<String>,
+    ) -> Result<()> {
+        for container_id in container_ids {
+            let mut should_skip_removal = false;
+
+            if let Err(err) = self.docker.stop_container(&container_id, None).await {
+                if !should_ignore_removal_failure(&err) {
+                    tracing::warn!(%err, "Failed to drain a container");
+                    bail!("Failed to stop the container");
+                } else {
+                    should_skip_removal = true;
+                }
+            }
+
+            if !should_skip_removal
+                && let Err(err) = self.docker.remove_container(&container_id, None).await
+                && !should_ignore_removal_failure(&err)
+            {
+                tracing::warn!(%err, "Failed to remove container");
+                bail!("Failed to remove the container");
+            }
+        }
+
+        // Currently we are only syncing the status, meaning
+        // if it were meant to be pruned, it will be pruned in the next deployment cycle.
+        deployment
+            .update()
+            .status(DeploymentStatus::Drained)
+            .exec(&mut self.db.get())
+            .await?;
+
+        Ok(())
+    }
 }
 
 fn should_ignore_removal_failure(err: &bollard::errors::Error) -> bool {

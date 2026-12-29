@@ -612,6 +612,10 @@ async fn handle_server_like_app_run(
         bail!("Failed to run replicas:\n{}", errors.join("\n"));
     }
 
+    for port in &resources.ports {
+        clear_port(port).await;
+    }
+
     Ok(())
 }
 
