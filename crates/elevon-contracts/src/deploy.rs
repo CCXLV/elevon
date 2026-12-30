@@ -130,7 +130,7 @@ pub enum AppRole {
     Worker,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppRuntimeOptions {
     pub cmd: Option<Vec<String>>,
@@ -138,6 +138,18 @@ pub struct AppRuntimeOptions {
     pub memory_limit: Option<i64>,
     pub cpu_limit: Option<i64>,
     pub network: Option<String>,
+}
+
+impl Default for AppRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            cmd: None,
+            restart: None,
+            memory_limit: None,
+            cpu_limit: None,
+            network: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -193,6 +205,7 @@ pub struct AppPayload {
     pub name: String,
     pub keep_releases: u8,
     pub role: AppRole,
+    pub replicas: usize,
     pub runtime_options: AppRuntimeOptions,
     pub healthcheck: AppHealthCheckConfig,
     pub routing: Option<AppRoutingPayload>,

@@ -176,6 +176,7 @@ pub fn prepare_apps_deploy_payload(
                 project: config.name.clone(),
                 name: name.to_string(),
                 role: cfg.role.clone(),
+                replicas: cfg.replicas,
                 healthcheck: cfg.healthcheck.clone(),
                 keep_releases: config
                     .keep_releases

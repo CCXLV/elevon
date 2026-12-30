@@ -67,6 +67,7 @@ impl Deployment {
             .deployment_id(deployment.id)
             .runtime(runtime_options)
             .role(AppRoleDb::from(&payload.role))
+            .replicas(&payload.replicas)
             .healthcheck(DeploymentHealthCheck::from(&payload.healthcheck))
             .exec(db)
             .await?;
@@ -329,6 +330,8 @@ pub struct DeploymentOption {
 
     #[default(AppRoleDb::Web)]
     pub role: AppRoleDb,
+
+    pub replicas: usize,
 
     pub runtime: DeploymentRuntimeOptions,
 
