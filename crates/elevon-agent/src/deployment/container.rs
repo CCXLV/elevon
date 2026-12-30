@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -22,7 +23,7 @@ use elevon_contracts::deploy::{
     AppPayload, AppRoutingConfigTrait, RegistryVars, StreamEvent, config::AppHealthCheckConfig,
 };
 use futures_util::TryStreamExt;
-use tokio::time::Instant;
+use tokio::{sync::Mutex, time::Instant};
 
 use crate::api::{
     db::models::{Deployment, DeploymentStatus, deployment::DeploymentHealthCheck},
@@ -33,6 +34,17 @@ use super::ActionState;
 
 pub const LABEL_APP_ID: &str = "elevon.app_id";
 pub const LABEL_DEPLOYMENT_ID: &str = "elevon.deployment_id";
+
+static DEPLOYMENT_LOCKS: LazyLock<Mutex<HashMap<uuid::Uuid, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A rollback can be requested on a deployment that the drain janitor
+/// is supposed to drain, so rollback should be rejected, until the janitor
+/// actually drains the deploymnet.
+pub async fn deployment_lock(id: uuid::Uuid) -> Arc<Mutex<()>> {
+    let mut locks = DEPLOYMENT_LOCKS.lock().await;
+    locks.entry(id).or_default().clone()
+}
 
 fn resolve_container_name(app_name: &str, deployment_id: &str, replica_idx: usize) -> String {
     format!("{app_name}-{deployment_id}-{replica_idx}")
@@ -301,6 +313,16 @@ pub async fn remove_container(
         .await
 }
 
+pub fn should_ignore_docker_failure(err: &bollard::errors::Error) -> bool {
+    match err {
+        bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message: _,
+        } => status_code == &404,
+        _ => false,
+    }
+}
+
 async fn check_container_health(
     docker: &bollard::Docker,
     container_id: &str,
@@ -530,6 +552,22 @@ mod tests {
             required_successes: 1,
             path: None,
         }
+    }
+
+    #[tokio::test]
+    async fn deployment_locks_are_shared_per_deployment() {
+        let first_id = uuid::Uuid::new_v4();
+        let second_id = uuid::Uuid::new_v4();
+        let first = deployment_lock(first_id).await;
+        let same = deployment_lock(first_id).await;
+        let other = deployment_lock(second_id).await;
+
+        let guard = first.lock().await;
+        assert!(same.try_lock().is_err());
+        assert!(other.try_lock().is_ok());
+
+        drop(guard);
+        assert!(same.try_lock().is_ok());
     }
 
     #[tokio::test]

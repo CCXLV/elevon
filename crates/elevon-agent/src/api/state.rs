@@ -2,6 +2,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use elevon_contracts::deploy::AppRoutingConfigTrait;
 use elevon_contracts::deploy::config::StaticRoutingConfig;
 use elevon_fs::agent::{AgentPath, AppEnvOptions, remove_app_files};
 use tokio::sync::RwLock;
@@ -10,8 +11,8 @@ use crate::api::db::AgentDb;
 use crate::api::db::models::deployment::DeploymentRoutingConfig;
 use crate::api::db::models::{Deployment, DeploymentStatus};
 use crate::deployment::container::{
-    check_containers_on_startup, find_containers_by_label, remove_container,
-    resolve_temp_container_name,
+    check_containers_on_startup, deployment_lock, find_containers_by_label, remove_container,
+    resolve_temp_container_name, should_ignore_docker_failure,
 };
 use crate::env::ElevonEnv;
 use crate::proxy::types::{DeployAppData, ProxyTarget};
@@ -58,7 +59,7 @@ impl ApiState {
             let is_static_app = deployment
                 .routing
                 .as_ref()
-                .is_some_and(|r| matches!(r.config, DeploymentRoutingConfig::StaticRouting(_)));
+                .is_some_and(|r| r.config.static_config().is_some());
 
             if is_static_app {
                 let container_name = resolve_temp_container_name(
@@ -66,7 +67,7 @@ impl ApiState {
                     &deployment.id.to_string(),
                 );
                 if let Err(err) = remove_container(&self.docker, &container_name).await
-                    && !should_ignore_removal_failure(&err)
+                    && !should_ignore_docker_failure(&err)
                 {
                     bail!("Failed to remove interrupted deployment container: {err}");
                 }
@@ -93,7 +94,7 @@ impl ApiState {
                 let results = futures_util::future::join_all(futures).await;
                 for (container_id, result) in container_ids.iter().zip(results) {
                     if let Err(err) = result
-                        && !should_ignore_removal_failure(&err)
+                        && !should_ignore_docker_failure(&err)
                     {
                         bail!("Failed to remove pending container {container_id}: {err}");
                     }
@@ -142,7 +143,27 @@ impl ApiState {
 
         let mut apps: Vec<DeployAppData> = Vec::new();
 
-        for mut deployment in deployments {
+        for deployment in deployments {
+            let lock = deployment_lock(deployment.id).await;
+            let _guard = lock.lock().await;
+
+            // re-fetch after locking in case the status changed
+            let Some(mut deployment) = Deployment::filter_by_id(deployment.id)
+                .include(Deployment::fields().app())
+                .first()
+                .exec(&mut db)
+                .await?
+            else {
+                continue;
+            };
+
+            if !matches!(
+                deployment.status,
+                DeploymentStatus::Active | DeploymentStatus::Draining | DeploymentStatus::Drained
+            ) {
+                continue;
+            }
+
             let deployment_id = deployment.id.to_string();
 
             let static_routing_config = deployment.routing.as_ref().and_then(|r| match &r.config {
@@ -247,6 +268,7 @@ impl ApiState {
         Ok(apps)
     }
 
+    /// The caller must hold the deployment lock.
     pub async fn drain_interrupted_drains(
         &self,
         deployment: &mut Deployment,
@@ -256,7 +278,7 @@ impl ApiState {
             let mut should_skip_removal = false;
 
             if let Err(err) = remove_container(&self.docker, &container_id).await {
-                if !should_ignore_removal_failure(&err) {
+                if !should_ignore_docker_failure(&err) {
                     tracing::warn!(%err, "Failed to drain a container");
                     bail!("Failed to stop the container");
                 } else {
@@ -266,7 +288,7 @@ impl ApiState {
 
             if !should_skip_removal
                 && let Err(err) = remove_container(&self.docker, &container_id).await
-                && !should_ignore_removal_failure(&err)
+                && !should_ignore_docker_failure(&err)
             {
                 tracing::warn!(%err, "Failed to remove container");
                 bail!("Failed to remove the container");
@@ -282,15 +304,5 @@ impl ApiState {
             .await?;
 
         Ok(())
-    }
-}
-
-fn should_ignore_removal_failure(err: &bollard::errors::Error) -> bool {
-    match err {
-        bollard::errors::Error::DockerResponseServerError {
-            status_code,
-            message: _,
-        } => status_code == &404,
-        _ => false,
     }
 }

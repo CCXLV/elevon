@@ -16,7 +16,10 @@ use crate::{
         state::SharedApiState,
         stream::{StreamResponse, lock_action, spawn_streaming_task},
     },
-    deployment::{DeploymentService, container::check_containers_on_startup},
+    deployment::{
+        DeploymentService,
+        container::{check_containers_on_startup, deployment_lock},
+    },
     proxy::types::DeployAppData,
     socket::{Socket, SocketType},
 };
@@ -84,6 +87,9 @@ async fn local_drain_app(
     State(state): State<SharedApiState>,
     Path(deployment_id): Path<uuid::Uuid>,
 ) -> Result<(), AppError> {
+    let lock = deployment_lock(deployment_id).await;
+    let _guard = lock.lock().await;
+
     let deployment = Deployment::filter_by_id(deployment_id)
         .include(Deployment::fields().routing())
         .first()

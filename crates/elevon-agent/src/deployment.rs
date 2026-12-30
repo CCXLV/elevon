@@ -35,6 +35,7 @@ use crate::{
         state::SharedApiState,
         stream::{StreamSender, emit},
     },
+    deployment::container::{deployment_lock, find_containers_by_label},
     proxy::types::{AgentEvent, DeployAppData, ProxyRouting, ProxyTarget},
     socket::Socket,
 };
@@ -129,6 +130,19 @@ impl DeploymentService {
 
     async fn rollback_deployment(&self, tx: &StreamSender, deployment: Deployment) -> Result<()> {
         use crate::api::db::models::app::AppRoleDb;
+
+        let lock = deployment_lock(deployment.id).await;
+        let _guard = lock
+            .try_lock()
+            .context("Another operation is in progress for this deployment")?;
+        let mut db = self.db.clone();
+        let deployment = Deployment::filter_by_id(deployment.id)
+            .include(Deployment::fields().app())
+            .include(Deployment::fields().options())
+            .first()
+            .exec(&mut db)
+            .await?
+            .context("Deployment no longer exists")?;
 
         if deployment.status != DeploymentStatus::Drained {
             bail!("Only drained deployments can be rolled back");
@@ -334,22 +348,21 @@ async fn rollback_deployment(
             bail!("Previous deployment's static files are missing");
         }
     } else {
-        // TODO: FIX
-        let name = format!("{}-{}", app_config.name, deployment.id);
+        let containers =
+            find_containers_by_label(&service.docker, &deployment.id.to_string()).await?;
 
-        match service.docker.inspect_container(&name, None).await {
-            Ok(_) => bail!("Previous deployment is still draining; try rollback again later"),
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => {}
-            Err(err) => return Err(err).context("Failed to inspect previous container"),
+        // A rollback can be requested while the old deployment is still serving
+        // in-flight requests. It should fail and let the janitor finish draining, and allow
+        // the user to retry afterward.
+        if !containers.is_empty() {
+            bail!("Previous deployment still has containers; try rollback again later");
         }
 
         container::pull_image(&action_state, &app_config.image_ref, &mut app_vars).await?;
     }
 
     let mut db = service.db.clone();
-    let previous = Deployment::get_latest_deployment(&mut db, &deployment.app_id).await?;
+    let current_deployment = Deployment::get_latest_deployment(&mut db, &deployment.app_id).await?;
     let mut resources = DeploymentResources::default();
 
     let result = activate_deployment(
@@ -378,7 +391,7 @@ async fn rollback_deployment(
         return Err(err.context("Rollback failed"));
     }
 
-    drain_previous(service, tx, &app_config.name, previous).await
+    drain_previous(service, tx, &app_config.name, current_deployment).await
 }
 
 async fn drain_previous(
@@ -699,7 +712,7 @@ pub async fn drain_app(
 }
 
 async fn prune_old_releases(
-    docker: &bollard::Docker,
+    _docker: &bollard::Docker,
     db: &mut toasty::Db,
     app_id: Uuid,
     keep_releases: u8,
