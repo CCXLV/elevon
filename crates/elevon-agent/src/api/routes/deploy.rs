@@ -84,7 +84,7 @@ async fn local_drain_app(
     State(state): State<SharedApiState>,
     Path(deployment_id): Path<uuid::Uuid>,
 ) -> Result<(), AppError> {
-    let deployment = Deployment::filter_by_id(&deployment_id)
+    let deployment = Deployment::filter_by_id(deployment_id)
         .include(Deployment::fields().routing())
         .first()
         .exec(&mut state.db.get())
@@ -109,11 +109,7 @@ async fn local_drain_app(
         ));
     }
 
-    let internal_port = deployment
-        .routing
-        .as_ref()
-        .map(|r| r.config.port())
-        .flatten();
+    let internal_port = deployment.routing.as_ref().and_then(|r| r.config.port());
 
     let replica_infos =
         check_containers_on_startup(&state.docker, &deployment_id.to_string(), internal_port)

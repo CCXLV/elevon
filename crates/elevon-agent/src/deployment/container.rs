@@ -31,8 +31,8 @@ use crate::api::{
 
 use super::ActionState;
 
-pub const LABEL_APP_ID: &'static str = "elevon.app_id";
-pub const LABEL_DEPLOYMENT_ID: &'static str = "elevon.deployment_id";
+pub const LABEL_APP_ID: &str = "elevon.app_id";
+pub const LABEL_DEPLOYMENT_ID: &str = "elevon.deployment_id";
 
 fn resolve_container_name(app_name: &str, deployment_id: &str, replica_idx: usize) -> String {
     format!("{app_name}-{deployment_id}-{replica_idx}")

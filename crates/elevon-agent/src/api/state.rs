@@ -198,7 +198,7 @@ impl ApiState {
                         DeploymentStatus::Drained
                     };
 
-                    let proxy_target = if targets.len() > 0 {
+                    let proxy_target = if !targets.is_empty() {
                         Some(ProxyTarget::Server(targets))
                     } else {
                         None
@@ -232,8 +232,7 @@ impl ApiState {
             }
 
             let proxy_routing = proxy_target
-                .map(|t| deployment.routing.as_ref().map(|r| r.to_proxy_routing(t)))
-                .flatten();
+                .and_then(|t| deployment.routing.as_ref().map(|r| r.to_proxy_routing(t)));
 
             let route_config = DeployAppData {
                 app_id: deployment.app_id.to_string(),

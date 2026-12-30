@@ -11,9 +11,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use bollard::{
     plugin::ContainerCreateBody,
-    query_parameters::{
-        CreateContainerOptionsBuilder, DownloadFromContainerOptions, RemoveContainerOptions,
-    },
+    query_parameters::{CreateContainerOptionsBuilder, DownloadFromContainerOptions},
 };
 use elevon_contracts::deploy::{
     AppPayload, AppRole, AppRollbackPayload, AppRoutingConfigTrait, AppRoutingPayload,
@@ -46,12 +44,7 @@ static ALLOCATED_PORTS: LazyLock<RwLock<HashSet<u16>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
 fn find_free_port(ports: &HashSet<u16>) -> Option<u16> {
-    for port in 3334..=9998 {
-        if !ports.contains(&port) && elevon_http::check_port(port).is_some() {
-            return Some(port);
-        }
-    }
-    None
+    (3334..=9998).find(|&port| !ports.contains(&port) && elevon_http::check_port(port).is_some())
 }
 
 async fn get_free_port() -> Result<u16> {
@@ -457,10 +450,8 @@ async fn activate_deployment(
         let mut routing = deployment.routing.clone();
 
         if let Some(routing) = &mut routing {
-            proxy_routing = Some(routing.to_proxy_routing(ProxyTarget::Static(
-                StaticRoutingConfig::from(static_config.clone()),
-            )));
-
+            proxy_routing =
+                Some(routing.to_proxy_routing(ProxyTarget::Static(static_config.clone())));
             routing.config = DeploymentRoutingConfig::StaticRouting(static_config.into());
         }
 
@@ -585,7 +576,7 @@ async fn handle_container_based_app_run(
     for container_id in &resources.container_ids {
         futures.push(container::check_health(
             action_state,
-            &container_id,
+            container_id,
             &app_config.healthcheck,
         ));
     }

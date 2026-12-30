@@ -544,9 +544,10 @@ impl ProxyHttp for ProxyService {
         ctx.backend_runtime = Some(backend_runtime);
 
         if let RouteTarget::Static(static_route) = path_route.target.as_ref() {
-            if let Err(_) = static_route
+            if static_route
                 .handle_request(&path_route.props, session)
                 .await
+                .is_err()
             {
                 not_found_response_headers(session).await?;
             }
