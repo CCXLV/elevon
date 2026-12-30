@@ -72,7 +72,7 @@ pub async fn emit_error(tx: &StreamSender, message: String) {
     emit(tx, StreamEvent::Error { message }).await;
 }
 
-pub fn stream_response(rx: StreamReceiver) -> StreamResponse {
+fn stream_response(rx: StreamReceiver) -> StreamResponse {
     let stream = ReceiverStream::new(rx);
     Sse::new(stream).keep_alive(
         KeepAlive::new()

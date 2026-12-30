@@ -33,10 +33,7 @@ use uuid::Uuid;
 
 use crate::{
     api::{
-        db::models::{
-            App, Deployment, DeploymentStatus,
-            deployment::{DeploymentRoutingConfig, DeploymentServerRouting},
-        },
+        db::models::{App, Deployment, DeploymentStatus, deployment::DeploymentRoutingConfig},
         state::SharedApiState,
         stream::{StreamSender, emit},
     },
@@ -44,8 +41,32 @@ use crate::{
     socket::Socket,
 };
 
+// TODO: RwLock might not be that much useful in here
 static ALLOCATED_PORTS: LazyLock<RwLock<HashSet<u16>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
+
+fn find_free_port(ports: &HashSet<u16>) -> Option<u16> {
+    for port in 3334..=9998 {
+        if !ports.contains(&port) && elevon_http::check_port(port).is_some() {
+            return Some(port);
+        }
+    }
+    None
+}
+
+async fn get_free_port() -> Result<u16> {
+    let mut ports = ALLOCATED_PORTS.write().await;
+    let port = find_free_port(&ports).ok_or_else(|| anyhow::anyhow!("No free port found"))?;
+
+    ports.insert(port);
+
+    Ok(port)
+}
+
+async fn clear_port(port: &u16) {
+    let mut ports = ALLOCATED_PORTS.write().await;
+    ports.remove(port);
+}
 
 pub struct DeploymentService {
     docker: Arc<bollard::Docker>,
@@ -176,29 +197,6 @@ impl DeploymentService {
 
         rollback_deployment(self, tx, payload, deployment).await
     }
-}
-
-fn find_free_port(ports: &HashSet<u16>) -> Option<u16> {
-    for port in 3334..=9998 {
-        if !ports.contains(&port) && elevon_http::check_port(port).is_some() {
-            return Some(port);
-        }
-    }
-    None
-}
-
-async fn get_free_port() -> Result<u16> {
-    let mut ports = ALLOCATED_PORTS.write().await;
-    let port = find_free_port(&ports).ok_or_else(|| anyhow::anyhow!("No free port found"))?;
-
-    ports.insert(port);
-
-    Ok(port)
-}
-
-async fn clear_port(port: &u16) {
-    let mut ports = ALLOCATED_PORTS.write().await;
-    ports.remove(port);
 }
 
 #[derive(Debug, Default)]
@@ -343,6 +341,7 @@ async fn rollback_deployment(
             bail!("Previous deployment's static files are missing");
         }
     } else {
+        // TODO: FIX
         let name = format!("{}-{}", app_config.name, deployment.id);
 
         match service.docker.inspect_container(&name, None).await {
@@ -472,7 +471,7 @@ async fn activate_deployment(
             .exec(&mut db)
             .await?;
     } else {
-        handle_server_like_app_run(
+        handle_container_based_app_run(
             service,
             action_state,
             deployment,
@@ -513,7 +512,7 @@ async fn activate_deployment(
     Ok(())
 }
 
-async fn handle_server_like_app_run(
+async fn handle_container_based_app_run(
     service: &DeploymentService,
     action_state: &ActionState<'_>,
     deployment: &mut Deployment,
@@ -564,15 +563,9 @@ async fn handle_server_like_app_run(
     }
 
     let mut futures = Vec::new();
-    errors.clear();
-
-    let run = async |id: &str| -> Result<String> {
-        service.docker.start_container(id, None).await?;
-        Ok(id.to_owned())
-    };
 
     for container_id in &resources.container_ids {
-        futures.push(run(container_id.as_str()));
+        futures.push(service.docker.start_container(container_id.as_str(), None));
     }
 
     let results = future::join_all(futures).await;
@@ -588,7 +581,6 @@ async fn handle_server_like_app_run(
     }
 
     let mut futures = Vec::new();
-    errors.clear();
 
     for container_id in &resources.container_ids {
         futures.push(container::check_health(
@@ -612,6 +604,10 @@ async fn handle_server_like_app_run(
         bail!("Failed to run replicas:\n{}", errors.join("\n"));
     }
 
+    // TODO: Why do we even clear ports, since if it reached to this point,
+    // it means that it was successful, so those ports are about to be used by active
+    // containers, so the next deployment wont actually be able to use them anymore.
+    // Is it a memory thing?
     for port in &resources.ports {
         clear_port(port).await;
     }
@@ -768,10 +764,9 @@ async fn handle_static_app_deployment(
 ) -> Result<()> {
     let out_dir = AgentPath::AppStaticDir(app_id, deployment_id.clone()).ensure_parent_dir()?;
 
-    let tmp_name = format!("{}-{}-tmp", app_name, deployment_id);
-
+    let container_name = container::resolve_temp_container_name(app_name, &deployment_id);
     let options = CreateContainerOptionsBuilder::default()
-        .name(&tmp_name)
+        .name(&container_name)
         .build();
 
     let config = ContainerCreateBody {
@@ -801,14 +796,7 @@ async fn handle_static_app_deployment(
 
     archive.unpack(out_dir).context("Failed to untar files")?;
 
-    let remove_options = RemoveContainerOptions {
-        force: true, // Forces removal even if it's somehow stuck running
-        ..Default::default()
-    };
-
-    docker
-        .remove_container(&container.id, Some(remove_options))
-        .await?;
+    container::remove_container(docker, &container.id).await?;
 
     // Resetting after removal so other failure won't try to remove already removed container
     resources

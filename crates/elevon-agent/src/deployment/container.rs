@@ -9,12 +9,13 @@ use anyhow::{Context, Result, bail};
 use bollard::{
     auth::DockerCredentials,
     plugin::{
-        ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum,
+        ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary,
         ContainerSummaryStateEnum, HealthStatusEnum, HostConfig, PortBinding, PortMap,
         PortSummaryTypeEnum, RestartPolicy,
     },
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptions,
+        RemoveContainerOptions,
     },
 };
 use elevon_contracts::deploy::{
@@ -32,6 +33,15 @@ use super::ActionState;
 
 pub const LABEL_APP_ID: &'static str = "elevon.app_id";
 pub const LABEL_DEPLOYMENT_ID: &'static str = "elevon.deployment_id";
+
+fn resolve_container_name(app_name: &str, deployment_id: &str, replica_idx: usize) -> String {
+    format!("{app_name}-{deployment_id}-{replica_idx}")
+}
+
+/// Container name for static applications
+pub fn resolve_temp_container_name(app_name: &str, deployment_id: &str) -> String {
+    format!("{app_name}-{deployment_id}-tmp")
+}
 
 pub(super) async fn pull_image(
     action_state: &ActionState<'_>,
@@ -115,7 +125,8 @@ pub(super) async fn create_container(
         .await;
     }
 
-    let container_name = format!("{}-{}-{}", app_config.name, deployment.id, replica_index);
+    let container_name =
+        resolve_container_name(&app_config.name, &deployment.id.to_string(), replica_index);
     let options = CreateContainerOptionsBuilder::new()
         .name(&container_name)
         .build();
@@ -206,11 +217,10 @@ pub struct ReplicaInfo {
     pub exposed_port: Option<u16>,
 }
 
-pub async fn check_containers_on_startup(
+pub async fn find_containers_by_label(
     docker: &bollard::Docker,
     deployment_id: &str,
-    internal_port: Option<u16>,
-) -> Result<Vec<ReplicaInfo>> {
+) -> Result<Vec<ContainerSummary>> {
     let filters = HashMap::from([(
         "label".to_owned(),
         vec![format!("{LABEL_DEPLOYMENT_ID}={deployment_id}")],
@@ -223,6 +233,16 @@ pub async fn check_containers_on_startup(
             ..Default::default()
         }))
         .await?;
+
+    Ok(containers)
+}
+
+pub async fn check_containers_on_startup(
+    docker: &bollard::Docker,
+    deployment_id: &str,
+    internal_port: Option<u16>,
+) -> Result<Vec<ReplicaInfo>> {
+    let containers = find_containers_by_label(docker, deployment_id).await?;
 
     let mut replicas: Vec<ReplicaInfo> = Vec::new();
 
@@ -265,6 +285,20 @@ pub async fn check_containers_on_startup(
     }
 
     Ok(replicas)
+}
+
+pub async fn remove_container(
+    docker: &bollard::Docker,
+    container_id: &str,
+) -> Result<(), bollard::errors::Error> {
+    let remove_options = RemoveContainerOptions {
+        force: true, // Forces removal even if it's somehow stuck running
+        ..Default::default()
+    };
+
+    docker
+        .remove_container(container_id, Some(remove_options))
+        .await
 }
 
 async fn check_container_health(

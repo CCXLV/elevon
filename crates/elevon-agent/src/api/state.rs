@@ -2,7 +2,6 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use bollard::query_parameters::RemoveContainerOptions;
 use elevon_contracts::deploy::config::StaticRoutingConfig;
 use elevon_fs::agent::{AgentPath, AppEnvOptions, remove_app_files};
 use tokio::sync::RwLock;
@@ -10,7 +9,10 @@ use tokio::sync::RwLock;
 use crate::api::db::AgentDb;
 use crate::api::db::models::deployment::DeploymentRoutingConfig;
 use crate::api::db::models::{Deployment, DeploymentStatus};
-use crate::deployment::container::check_containers_on_startup;
+use crate::deployment::container::{
+    check_containers_on_startup, find_containers_by_label, remove_container,
+    resolve_temp_container_name,
+};
 use crate::env::ElevonEnv;
 use crate::proxy::types::{DeployAppData, ProxyTarget};
 use crate::socket::{Socket, SocketType};
@@ -39,39 +41,61 @@ impl ApiState {
             proxy_socket,
         };
 
-        state.check_pending_deployments().await?;
+        state.remove_pending_deployments().await?;
 
         Ok(state)
     }
 
-    async fn check_pending_deployments(&self) -> Result<()> {
+    async fn remove_pending_deployments(&self) -> Result<()> {
         let mut db = self.db.get();
-        let pending =
+        let deployments =
             Deployment::filter(Deployment::fields().status().eq(DeploymentStatus::Pending))
                 .include(Deployment::fields().app())
                 .exec(&mut db)
                 .await?;
 
-        for mut deployment in pending {
-            let app_name = deployment.app.get().name.clone();
-            let name = format!("{}-{}", app_name, deployment.id);
-            let temporary_name = format!("{name}-tmp");
+        for mut deployment in deployments {
+            let is_static_app = deployment
+                .routing
+                .as_ref()
+                .is_some_and(|r| matches!(r.config, DeploymentRoutingConfig::StaticRouting(_)));
 
-            for container in [name.as_str(), temporary_name.as_str()] {
-                let options = RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                };
+            if is_static_app {
+                let container_name = resolve_temp_container_name(
+                    &deployment.app.get().name,
+                    &deployment.id.to_string(),
+                );
+                if let Err(err) = remove_container(&self.docker, &container_name).await
+                    && !should_ignore_removal_failure(&err)
+                {
+                    bail!("Failed to remove interrupted deployment container: {err}");
+                }
+            } else {
+                let containers =
+                    find_containers_by_label(&self.docker, &deployment.id.to_string()).await?;
 
-                match self.docker.remove_container(container, Some(options)).await {
-                    Ok(())
-                    | Err(bollard::errors::Error::DockerResponseServerError {
-                        status_code: 404,
-                        ..
-                    }) => {}
-                    Err(err) => {
-                        return Err(err)
-                            .context("Failed to remove interrupted deployment container");
+                let mut futures = Vec::new();
+                let mut container_ids = Vec::new();
+
+                for container in containers {
+                    let Some(container_id) = container.id else {
+                        bail!(
+                            "Pending deployment {} has a container without an ID",
+                            deployment.id
+                        );
+                    };
+
+                    let docker = self.docker.clone();
+                    container_ids.push(container_id.clone());
+                    futures.push(async move { remove_container(&docker, &container_id).await });
+                }
+
+                let results = futures_util::future::join_all(futures).await;
+                for (container_id, result) in container_ids.iter().zip(results) {
+                    if let Err(err) = result
+                        && !should_ignore_removal_failure(&err)
+                    {
+                        bail!("Failed to remove pending container {container_id}: {err}");
                     }
                 }
             }
@@ -232,7 +256,7 @@ impl ApiState {
         for container_id in container_ids {
             let mut should_skip_removal = false;
 
-            if let Err(err) = self.docker.stop_container(&container_id, None).await {
+            if let Err(err) = remove_container(&self.docker, &container_id).await {
                 if !should_ignore_removal_failure(&err) {
                     tracing::warn!(%err, "Failed to drain a container");
                     bail!("Failed to stop the container");
@@ -242,7 +266,7 @@ impl ApiState {
             }
 
             if !should_skip_removal
-                && let Err(err) = self.docker.remove_container(&container_id, None).await
+                && let Err(err) = remove_container(&self.docker, &container_id).await
                 && !should_ignore_removal_failure(&err)
             {
                 tracing::warn!(%err, "Failed to remove container");
