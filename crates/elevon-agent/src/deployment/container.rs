@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -9,16 +10,20 @@ use anyhow::{Context, Result, bail};
 use bollard::{
     auth::DockerCredentials,
     plugin::{
-        ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, HealthStatusEnum,
-        HostConfig, PortBinding, PortMap, RestartPolicy,
+        ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary,
+        ContainerSummaryStateEnum, HealthStatusEnum, HostConfig, PortBinding, PortMap,
+        PortSummaryTypeEnum, RestartPolicy,
     },
-    query_parameters::{CreateContainerOptionsBuilder, CreateImageOptionsBuilder},
+    query_parameters::{
+        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptions,
+        RemoveContainerOptions,
+    },
 };
 use elevon_contracts::deploy::{
     AppPayload, AppRoutingConfigTrait, RegistryVars, StreamEvent, config::AppHealthCheckConfig,
 };
 use futures_util::TryStreamExt;
-use tokio::time::Instant;
+use tokio::{sync::Mutex, time::Instant};
 
 use crate::api::{
     db::models::{Deployment, DeploymentStatus, deployment::DeploymentHealthCheck},
@@ -26,6 +31,29 @@ use crate::api::{
 };
 
 use super::ActionState;
+
+pub const LABEL_APP_ID: &str = "elevon.app_id";
+pub const LABEL_DEPLOYMENT_ID: &str = "elevon.deployment_id";
+
+static DEPLOYMENT_LOCKS: LazyLock<Mutex<HashMap<uuid::Uuid, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A rollback can be requested on a deployment that the drain janitor
+/// is supposed to drain, so rollback should be rejected, until the janitor
+/// actually drains the deploymnet.
+pub async fn deployment_lock(id: uuid::Uuid) -> Arc<Mutex<()>> {
+    let mut locks = DEPLOYMENT_LOCKS.lock().await;
+    locks.entry(id).or_default().clone()
+}
+
+fn resolve_container_name(app_name: &str, deployment_id: &str, replica_idx: usize) -> String {
+    format!("{app_name}-{deployment_id}-{replica_idx}")
+}
+
+/// Container name for static applications
+pub fn resolve_temp_container_name(app_name: &str, deployment_id: &str) -> String {
+    format!("{app_name}-{deployment_id}-tmp")
+}
 
 pub(super) async fn pull_image(
     action_state: &ActionState<'_>,
@@ -95,9 +123,10 @@ pub(super) async fn create_container(
     deployment: &Deployment,
     app_config: &AppPayload,
     app_vars: &HashMap<String, String>,
-    new_port: Option<u16>,
+    replica_index: usize,
+    exposed_port: Option<u16>,
 ) -> Result<String> {
-    if let Some(port) = new_port {
+    if let Some(port) = exposed_port {
         emit(
             action_state.tx,
             StreamEvent::log(format!(
@@ -108,7 +137,8 @@ pub(super) async fn create_container(
         .await;
     }
 
-    let container_name = format!("{}-{}", app_config.name, deployment.id);
+    let container_name =
+        resolve_container_name(&app_config.name, &deployment.id.to_string(), replica_index);
     let options = CreateContainerOptionsBuilder::new()
         .name(&container_name)
         .build();
@@ -122,7 +152,7 @@ pub(super) async fn create_container(
 
     if let (Some(internal_port), Some(exposed_port)) = (
         app_config.routing.as_ref().and_then(|r| r.config.port()),
-        new_port,
+        exposed_port,
     ) {
         port_bindings.insert(
             format!("{}/tcp", internal_port),
@@ -146,8 +176,8 @@ pub(super) async fn create_container(
     });
 
     let labels = HashMap::from([
-        ("elevon.app_id".to_owned(), deployment.app_id.to_string()),
-        ("elevon.deployment_id".to_owned(), deployment.id.to_string()),
+        (LABEL_APP_ID.to_owned(), deployment.app_id.to_string()),
+        (LABEL_DEPLOYMENT_ID.to_owned(), deployment.id.to_string()),
     ]);
 
     let config = ContainerCreateBody {
@@ -193,35 +223,103 @@ pub(super) async fn check_health(
     Ok(DeploymentStatus::Active)
 }
 
-pub async fn check_container_state(
+pub struct ReplicaInfo {
+    pub container_id: String,
+    pub state: DeploymentStatus,
+    pub exposed_port: Option<u16>,
+}
+
+pub async fn find_containers_by_label(
     docker: &bollard::Docker,
-    container_id: &str,
-    is_fresh_deployment: bool,
-) -> DeploymentStatus {
-    let Ok(container) = docker.inspect_container(container_id, None).await else {
-        return DeploymentStatus::Failed;
-    };
+    deployment_id: &str,
+) -> Result<Vec<ContainerSummary>> {
+    let filters = HashMap::from([(
+        "label".to_owned(),
+        vec![format!("{LABEL_DEPLOYMENT_ID}={deployment_id}")],
+    )]);
 
-    let Some(state) = container.state else {
-        return DeploymentStatus::Failed;
-    };
-    let Some(status) = state.status else {
-        return DeploymentStatus::Failed;
-    };
+    let containers = docker
+        .list_containers(Some(ListContainersOptions {
+            filters: Some(filters),
+            all: true,
+            ..Default::default()
+        }))
+        .await?;
 
-    if is_fresh_deployment {
-        return match status {
-            ContainerStateStatusEnum::RUNNING => DeploymentStatus::Active,
-            _ => DeploymentStatus::Failed,
+    Ok(containers)
+}
+
+pub async fn check_containers_on_startup(
+    docker: &bollard::Docker,
+    deployment_id: &str,
+    internal_port: Option<u16>,
+) -> Result<Vec<ReplicaInfo>> {
+    let containers = find_containers_by_label(docker, deployment_id).await?;
+
+    let mut replicas: Vec<ReplicaInfo> = Vec::new();
+
+    for container in containers {
+        let container_id = container.id.context("Listed container has no ID")?;
+        let exposed_port = internal_port.and_then(|internal_p| {
+            container.ports.as_deref().and_then(|ports| {
+                ports
+                    .iter()
+                    .find(|port| {
+                        port.private_port == internal_p
+                            && port.typ == Some(PortSummaryTypeEnum::TCP)
+                    })
+                    .and_then(|port| port.public_port)
+            })
+        });
+
+        let mut replica_info = ReplicaInfo {
+            container_id,
+            state: DeploymentStatus::Failed,
+            exposed_port,
         };
+
+        let Some(state) = container.state else {
+            replicas.push(replica_info);
+            continue;
+        };
+
+        let container_state = match state {
+            ContainerSummaryStateEnum::RUNNING => DeploymentStatus::Active,
+            ContainerSummaryStateEnum::RESTARTING
+            | ContainerSummaryStateEnum::STOPPING
+            | ContainerSummaryStateEnum::EXITED => DeploymentStatus::Failed,
+            _ => DeploymentStatus::Drained,
+        };
+
+        replica_info.state = container_state;
+
+        replicas.push(replica_info);
     }
 
-    match status {
-        ContainerStateStatusEnum::RUNNING => DeploymentStatus::Active,
-        ContainerStateStatusEnum::RESTARTING
-        | ContainerStateStatusEnum::STOPPING
-        | ContainerStateStatusEnum::EXITED => DeploymentStatus::Failed,
-        _ => DeploymentStatus::Drained,
+    Ok(replicas)
+}
+
+pub async fn remove_container(
+    docker: &bollard::Docker,
+    container_id: &str,
+) -> Result<(), bollard::errors::Error> {
+    let remove_options = RemoveContainerOptions {
+        force: true, // Forces removal even if it's somehow stuck running
+        ..Default::default()
+    };
+
+    docker
+        .remove_container(container_id, Some(remove_options))
+        .await
+}
+
+pub fn should_ignore_docker_failure(err: &bollard::errors::Error) -> bool {
+    match err {
+        bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message: _,
+        } => status_code == &404,
+        _ => false,
     }
 }
 
@@ -454,6 +552,22 @@ mod tests {
             required_successes: 1,
             path: None,
         }
+    }
+
+    #[tokio::test]
+    async fn deployment_locks_are_shared_per_deployment() {
+        let first_id = uuid::Uuid::new_v4();
+        let second_id = uuid::Uuid::new_v4();
+        let first = deployment_lock(first_id).await;
+        let same = deployment_lock(first_id).await;
+        let other = deployment_lock(second_id).await;
+
+        let guard = first.lock().await;
+        assert!(same.try_lock().is_err());
+        assert!(other.try_lock().is_ok());
+
+        drop(guard);
+        assert!(same.try_lock().is_ok());
     }
 
     #[tokio::test]

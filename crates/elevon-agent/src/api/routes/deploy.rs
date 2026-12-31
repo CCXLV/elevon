@@ -5,7 +5,7 @@ use axum::{
     response::Result,
     routing::{get, post},
 };
-use elevon_contracts::deploy::{AppDeployPayload, AppRollbackPayload};
+use elevon_contracts::deploy::{AppDeployPayload, AppRollbackPayload, AppRoutingConfigTrait};
 use elevon_http::error::{AppError, AppJson};
 use reqwest::StatusCode;
 
@@ -16,7 +16,10 @@ use crate::{
         state::SharedApiState,
         stream::{StreamResponse, lock_action, spawn_streaming_task},
     },
-    deployment::DeploymentService,
+    deployment::{
+        DeploymentService,
+        container::{check_containers_on_startup, deployment_lock},
+    },
     proxy::types::DeployAppData,
     socket::{Socket, SocketType},
 };
@@ -84,22 +87,49 @@ async fn local_drain_app(
     State(state): State<SharedApiState>,
     Path(deployment_id): Path<uuid::Uuid>,
 ) -> Result<(), AppError> {
-    let mut deployment = Deployment::get_by_id(&mut state.db.get(), deployment_id).await?;
+    let lock = deployment_lock(deployment_id).await;
+    let _guard = lock.lock().await;
 
-    // Successfully drained, return success
-    if deployment.status == DeploymentStatus::Drained && deployment.container_id.is_none() {
-        return Ok(());
-    }
+    let deployment = Deployment::filter_by_id(deployment_id)
+        .include(Deployment::fields().routing())
+        .first()
+        .exec(&mut state.db.get())
+        .await?;
 
-    if deployment.status != DeploymentStatus::Draining {
+    let Some(mut deployment) = deployment else {
+        return Err(AppError::client(
+            StatusCode::NOT_FOUND,
+            "deployment_not_found",
+            "Deployment not found",
+        ));
+    };
+
+    if !matches!(
+        deployment.status,
+        DeploymentStatus::Draining | DeploymentStatus::Drained
+    ) {
         return Err(AppError::client(
             StatusCode::BAD_REQUEST,
             "invalid_deployment_status",
-            "Can only drain deployments that are to be drained",
+            "Deployment must be draining or drained",
         ));
     }
 
-    state.drain_interrupted_drains(&mut deployment).await?;
+    let internal_port = deployment.routing.as_ref().and_then(|r| r.config.port());
+
+    let replica_infos =
+        check_containers_on_startup(&state.docker, &deployment_id.to_string(), internal_port)
+            .await?;
+
+    state
+        .drain_interrupted_drains(
+            &mut deployment,
+            replica_infos
+                .iter()
+                .map(|r| r.container_id.clone())
+                .collect(),
+        )
+        .await?;
 
     Ok(())
 }

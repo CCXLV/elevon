@@ -4,15 +4,14 @@ mod errors;
 use std::{
     collections::{HashMap, HashSet},
     io::Cursor,
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, LazyLock},
 };
 
 use anyhow::{Context, Result, bail};
 use bollard::{
     plugin::ContainerCreateBody,
-    query_parameters::{
-        CreateContainerOptionsBuilder, DownloadFromContainerOptions, RemoveContainerOptions,
-    },
+    query_parameters::{CreateContainerOptionsBuilder, DownloadFromContainerOptions},
 };
 use elevon_contracts::deploy::{
     AppPayload, AppRole, AppRollbackPayload, AppRoutingConfigTrait, AppRoutingPayload,
@@ -25,26 +24,43 @@ use elevon_fs::agent::{
     remove_app_files,
     tls::write_tls_file,
 };
-use futures_util::stream::StreamExt;
+use futures_util::{future, stream::StreamExt};
 use tar::Archive;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::{
     api::{
-        db::models::{
-            App, Deployment, DeploymentStatus,
-            deployment::{DeploymentRoutingConfig, DeploymentServerRouting},
-        },
+        db::models::{App, Deployment, DeploymentStatus, deployment::DeploymentRoutingConfig},
         state::SharedApiState,
         stream::{StreamSender, emit},
     },
-    proxy::types::{AgentEvent, DeployAppData},
+    deployment::container::{deployment_lock, find_containers_by_label},
+    proxy::types::{AgentEvent, DeployAppData, ProxyRouting, ProxyTarget},
     socket::Socket,
 };
 
+// TODO: RwLock might not be that much useful in here
 static ALLOCATED_PORTS: LazyLock<RwLock<HashSet<u16>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
+
+fn find_free_port(ports: &HashSet<u16>) -> Option<u16> {
+    (3334..=9998).find(|&port| !ports.contains(&port) && elevon_http::check_port(port).is_some())
+}
+
+async fn get_free_port() -> Result<u16> {
+    let mut ports = ALLOCATED_PORTS.write().await;
+    let port = find_free_port(&ports).ok_or_else(|| anyhow::anyhow!("No free port found"))?;
+
+    ports.insert(port);
+
+    Ok(port)
+}
+
+async fn clear_port(port: &u16) {
+    let mut ports = ALLOCATED_PORTS.write().await;
+    ports.remove(port);
+}
 
 pub struct DeploymentService {
     docker: Arc<bollard::Docker>,
@@ -115,6 +131,19 @@ impl DeploymentService {
     async fn rollback_deployment(&self, tx: &StreamSender, deployment: Deployment) -> Result<()> {
         use crate::api::db::models::app::AppRoleDb;
 
+        let lock = deployment_lock(deployment.id).await;
+        let _guard = lock
+            .try_lock()
+            .context("Another operation is in progress for this deployment")?;
+        let mut db = self.db.clone();
+        let deployment = Deployment::filter_by_id(deployment.id)
+            .include(Deployment::fields().app())
+            .include(Deployment::fields().options())
+            .first()
+            .exec(&mut db)
+            .await?
+            .context("Deployment no longer exists")?;
+
         if deployment.status != DeploymentStatus::Drained {
             bail!("Only drained deployments can be rolled back");
         }
@@ -132,17 +161,17 @@ impl DeploymentService {
             AppRoleDb::Worker => AppRole::Worker,
         };
 
-        let routing = deployment.routing.as_ref().map(|r| r.for_deployment());
-
         if role == AppRole::Web
-            && routing
+            && deployment
+                .routing
                 .as_ref()
                 .is_some_and(|r| r.config.port().is_none() && r.config.static_config().is_none())
         {
             bail!("Cannot roll back web deployment: original container port is unavailable");
         }
 
-        let vars = if routing
+        let vars = if deployment
+            .routing
             .as_ref()
             .is_some_and(|r| r.config.static_config().is_none())
         {
@@ -169,7 +198,7 @@ impl DeploymentService {
             replicas: options.replicas,
             runtime_options: AppRuntimeOptions::from(&options.runtime),
             healthcheck: AppHealthCheckConfig::from(&options.healthcheck),
-            routing,
+            routing: deployment.routing.as_ref().map(AppRoutingPayload::from),
             vars,
         };
 
@@ -177,34 +206,10 @@ impl DeploymentService {
     }
 }
 
-fn find_free_port() -> Option<u16> {
-    for port in 3334..=9998 {
-        match elevon_http::check_port(port) {
-            Some(p) => return Some(p),
-            None => continue,
-        }
-    }
-    None
-}
-
-async fn get_free_port() -> Result<u16> {
-    let mut ports = ALLOCATED_PORTS.write().await;
-    let port = find_free_port().ok_or_else(|| anyhow::anyhow!("No free port found"))?;
-
-    ports.insert(port);
-
-    Ok(port)
-}
-
-async fn clear_port(port: &u16) {
-    let mut ports = ALLOCATED_PORTS.write().await;
-    ports.remove(port);
-}
-
 #[derive(Debug, Default)]
 struct DeploymentResources {
-    port: Option<u16>,
-    container_id: Option<String>,
+    ports: Vec<u16>,
+    container_ids: Vec<String>,
 }
 
 struct ActionState<'a> {
@@ -343,21 +348,21 @@ async fn rollback_deployment(
             bail!("Previous deployment's static files are missing");
         }
     } else {
-        let name = format!("{}-{}", app_config.name, deployment.id);
+        let containers =
+            find_containers_by_label(&service.docker, &deployment.id.to_string()).await?;
 
-        match service.docker.inspect_container(&name, None).await {
-            Ok(_) => bail!("Previous deployment is still draining; try rollback again later"),
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => {}
-            Err(err) => return Err(err).context("Failed to inspect previous container"),
+        // A rollback can be requested while the old deployment is still serving
+        // in-flight requests. It should fail and let the janitor finish draining, and allow
+        // the user to retry afterward.
+        if !containers.is_empty() {
+            bail!("Previous deployment still has containers; try rollback again later");
         }
 
         container::pull_image(&action_state, &app_config.image_ref, &mut app_vars).await?;
     }
 
     let mut db = service.db.clone();
-    let previous = Deployment::get_latest_deployment(&mut db, &deployment.app_id).await?;
+    let current_deployment = Deployment::get_latest_deployment(&mut db, &deployment.app_id).await?;
     let mut resources = DeploymentResources::default();
 
     let result = activate_deployment(
@@ -386,7 +391,7 @@ async fn rollback_deployment(
         return Err(err.context("Rollback failed"));
     }
 
-    drain_previous(service, tx, &app_config.name, previous).await
+    drain_previous(service, tx, &app_config.name, current_deployment).await
 }
 
 async fn drain_previous(
@@ -441,6 +446,10 @@ async fn activate_deployment(
     resources: &mut DeploymentResources,
     app_vars: HashMap<String, String>,
 ) -> Result<()> {
+    if app_config.replicas == 0 {
+        bail!("Invalid replica count: 0");
+    }
+
     let mut db = service.db.clone();
 
     let static_config = app_config
@@ -448,10 +457,14 @@ async fn activate_deployment(
         .as_ref()
         .and_then(|routing| routing.config.static_config());
 
+    let mut proxy_routing: Option<ProxyRouting> = None;
+
     if let Some(static_config) = static_config {
         let mut routing = deployment.routing.clone();
 
         if let Some(routing) = &mut routing {
+            proxy_routing =
+                Some(routing.to_proxy_routing(ProxyTarget::Static(static_config.clone())));
             routing.config = DeploymentRoutingConfig::StaticRouting(static_config.into());
         }
 
@@ -462,63 +475,146 @@ async fn activate_deployment(
             .exec(&mut db)
             .await?;
     } else {
-        let new_port = match app_config.role {
-            AppRole::Web => Some(get_free_port().await?),
-            _ => None,
-        };
+        handle_container_based_app_run(
+            service,
+            action_state,
+            deployment,
+            app_config,
+            resources,
+            app_vars,
+        )
+        .await?;
 
-        resources.port = new_port;
+        deployment
+            .update()
+            .status(DeploymentStatus::Active)
+            .exec(&mut db)
+            .await?;
 
-        let container_id =
-            container::create_container(action_state, deployment, app_config, &app_vars, new_port)
-                .await
-                .context("Failed to create container")?;
-
-        resources.container_id = Some(container_id.clone());
-
-        let mut routing = deployment.routing.clone();
-
-        if let (Some(routing), Some(new_port)) = (&mut routing, new_port) {
-            let internal_port = match &routing.config {
-                DeploymentRoutingConfig::ServerRouting(cfg) => cfg.internal_port,
-                _ => 0,
-            };
-
-            routing.config = DeploymentRoutingConfig::ServerRouting(DeploymentServerRouting {
-                // TODO: Need to use the current one or just not touch it
-                internal_port,
-                exposed_port: new_port,
+        if let Some(routing) = app_config.routing.as_ref() {
+            let proxy_target = ProxyTarget::Server(
+                resources
+                    .ports
+                    .iter()
+                    .map(|port| {
+                        SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), *port)
+                    })
+                    .collect(),
+            );
+            proxy_routing = Some(ProxyRouting {
+                domain: routing.domain.clone(),
+                path_prefix: routing.path_prefix.clone(),
+                target: proxy_target,
             });
         }
-
-        deployment
-            .update()
-            .container_id(container_id.clone())
-            .routing(routing)
-            .exec(&mut db)
-            .await?;
-
-        service
-            .docker
-            .start_container(&container_id, None)
-            .await
-            .context("Failed to start container")?;
-
-        let deployment_status =
-            container::check_health(action_state, &container_id, &app_config.healthcheck)
-                .await
-                .context("Failed to check container health")?;
-
-        deployment
-            .update()
-            .status(deployment_status)
-            .exec(&mut db)
-            .await?;
     }
 
-    send_upsert(service, action_state, deployment)
+    send_upsert(service, action_state, deployment, proxy_routing)
         .await
         .context("Failed to send upsert request")?;
+
+    Ok(())
+}
+
+async fn handle_container_based_app_run(
+    service: &DeploymentService,
+    action_state: &ActionState<'_>,
+    deployment: &mut Deployment,
+    app_config: &AppPayload,
+    resources: &mut DeploymentResources,
+    app_vars: HashMap<String, String>,
+) -> Result<()> {
+    if app_config.role == AppRole::Web {
+        for _ in 0..app_config.replicas {
+            let port = get_free_port().await?;
+            resources.ports.push(port);
+        }
+    }
+
+    let mut futures = Vec::new();
+
+    for replica_idx in 0..app_config.replicas {
+        let exposed_port = resources.ports.get(replica_idx).copied();
+        futures.push(container::create_container(
+            action_state,
+            deployment,
+            app_config,
+            &app_vars,
+            replica_idx,
+            exposed_port,
+        ));
+    }
+
+    let results = future::join_all(futures).await;
+    let mut errors: Vec<String> = Vec::new();
+
+    for (replica_idx, result) in (0..app_config.replicas).zip(results) {
+        match result {
+            Ok(container_id) => {
+                resources.container_ids.push(container_id);
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "Failed to create a container for '{}' replica: {err}",
+                    replica_idx + 1
+                ));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("Failed to create replicas:\n{}", errors.join("\n"));
+    }
+
+    let mut futures = Vec::new();
+
+    for container_id in &resources.container_ids {
+        futures.push(service.docker.start_container(container_id.as_str(), None));
+    }
+
+    let results = future::join_all(futures).await;
+
+    for (container_id, result) in resources.container_ids.iter().zip(results) {
+        if let Err(err) = result {
+            errors.push(format!("Failed to start a containe {container_id}: {err}"));
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("Failed to start running replicas:\n{}", errors.join("\n"));
+    }
+
+    let mut futures = Vec::new();
+
+    for container_id in &resources.container_ids {
+        futures.push(container::check_health(
+            action_state,
+            container_id,
+            &app_config.healthcheck,
+        ));
+    }
+
+    let results = future::join_all(futures).await;
+
+    for (container_id, result) in resources.container_ids.iter().zip(results) {
+        if let Err(err) = result {
+            errors.push(format!(
+                "Container {container_id} failed to pass health check: {err}"
+            ));
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("Failed to run replicas:\n{}", errors.join("\n"));
+    }
+
+    // TODO: Why do we even clear ports, since if it reached to this point,
+    // it means that it was successful, so those ports are about to be used by active
+    // containers, so the next deployment wont actually be able to use them anymore.
+    // Is it a memory thing?
+    for port in &resources.ports {
+        clear_port(port).await;
+    }
 
     Ok(())
 }
@@ -568,6 +664,7 @@ async fn send_upsert(
     service: &DeploymentService,
     action_state: &ActionState<'_>,
     deployment: &Deployment,
+    routing: Option<ProxyRouting>,
 ) -> Result<()> {
     if deployment.routing.is_some() {
         emit(
@@ -583,9 +680,9 @@ async fn send_upsert(
     let app_data = DeployAppData {
         app_id: deployment.app_id.to_string(),
         deployment_id: deployment.id.to_string(),
-        container_id: deployment.container_id.clone(),
+        // container_id: deployment.container_id.clone(),
         status: DeploymentStatus::Active,
-        routing: deployment.routing.as_ref().map(|r| r.for_proxy()),
+        routing,
     };
 
     service
@@ -623,9 +720,9 @@ async fn prune_old_releases(
     let deployments =
         Deployment::list_by_app_id(db, &app_id, u16::MAX as usize, keep_releases as usize).await?;
 
-    for mut old_dep in deployments {
+    for mut deployment in deployments {
         if matches!(
-            old_dep.status,
+            deployment.status,
             DeploymentStatus::Active
                 | DeploymentStatus::Pending
                 | DeploymentStatus::Pruned
@@ -634,23 +731,19 @@ async fn prune_old_releases(
             continue;
         }
 
-        if let Some(container_id) = &old_dep.container_id {
-            match docker.inspect_container(container_id, None).await {
-                Ok(_) => continue,
-                Err(bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404, ..
-                }) => {}
-                Err(err) => return Err(err.into()),
-            }
+        let containers = find_containers_by_label(docker, &deployment.id.to_string()).await?;
+        if !containers.is_empty() {
+            continue;
         }
 
-        let dir = AgentPath::AppDeploymentDir(app_id.to_string(), old_dep.id.to_string()).resolve();
+        let dir =
+            AgentPath::AppDeploymentDir(app_id.to_string(), deployment.id.to_string()).resolve();
         if dir.exists() {
-            let options = AppEnvOptions::app(app_id.to_string(), old_dep.id.to_string());
+            let options = AppEnvOptions::app(app_id.to_string(), deployment.id.to_string());
             remove_app_files(options).context("Failed to remove app files")?;
         }
 
-        old_dep
+        deployment
             .update()
             .status(DeploymentStatus::Pruned)
             .exec(db)
@@ -671,10 +764,9 @@ async fn handle_static_app_deployment(
 ) -> Result<()> {
     let out_dir = AgentPath::AppStaticDir(app_id, deployment_id.clone()).ensure_parent_dir()?;
 
-    let tmp_name = format!("{}-{}-tmp", app_name, deployment_id);
-
+    let container_name = container::resolve_temp_container_name(app_name, &deployment_id);
     let options = CreateContainerOptionsBuilder::default()
-        .name(&tmp_name)
+        .name(&container_name)
         .build();
 
     let config = ContainerCreateBody {
@@ -685,7 +777,7 @@ async fn handle_static_app_deployment(
 
     let container = docker.create_container(Some(options), config).await?;
 
-    resources.container_id = Some(container.id.to_string());
+    resources.container_ids.push(container.id.to_string());
 
     let downlod_options = DownloadFromContainerOptions {
         path: static_config.directory.to_string(),
@@ -704,17 +796,12 @@ async fn handle_static_app_deployment(
 
     archive.unpack(out_dir).context("Failed to untar files")?;
 
-    let remove_options = RemoveContainerOptions {
-        force: true, // Forces removal even if it's somehow stuck running
-        ..Default::default()
-    };
-
-    docker
-        .remove_container(&container.id, Some(remove_options))
-        .await?;
+    container::remove_container(docker, &container.id).await?;
 
     // Resetting after removal so other failure won't try to remove already removed container
-    resources.container_id = None;
+    resources
+        .container_ids
+        .retain(|id| id != container.id.as_str());
 
     Ok(())
 }

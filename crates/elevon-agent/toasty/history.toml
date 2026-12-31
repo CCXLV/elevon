@@ -9,3 +9,8 @@ snapshot_name = "20261207_025240_snapshot.toml"
 id = 2870990402255099061
 name = "20261228_042502_migration.sql"
 snapshot_name = "20261228_042502_snapshot.toml"
+
+[[migrations]]
+id = 3652797054199030699
+name = "20261231_091433_migration.sql"
+snapshot_name = "20261231_091433_snapshot.toml"

@@ -1,4 +1,3 @@
-use bollard::query_parameters::RemoveContainerOptions;
 use elevon_fs::agent::{AppEnvOptions, remove_app_files};
 
 use super::{ActionState, DeploymentResources, clear_port};
@@ -64,28 +63,21 @@ async fn cleanup_resources(
         failures.push(format!("Failed to update deployment status: {err:#}"));
     }
 
-    if let Some(port) = resources.port {
-        clear_port(&port).await;
-
-        resources.port = None;
+    for port in &resources.ports {
+        clear_port(port).await;
     }
 
-    if let Some(container_id) = resources.container_id.as_ref() {
-        let options = RemoveContainerOptions {
-            force: true,
-            ..Default::default()
-        };
+    resources.ports.clear();
 
-        if let Err(err) = action_state
-            .docker
-            .remove_container(container_id, Some(options))
-            .await
+    for container_id in &resources.container_ids {
+        if let Err(err) =
+            super::container::remove_container(&action_state.docker, container_id).await
         {
             failures.push(format!("Failed to remove container: {err:#}"));
-        } else {
-            resources.container_id = None;
         }
     }
+
+    resources.container_ids.clear();
 
     failures
 }
