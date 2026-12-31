@@ -209,9 +209,9 @@ impl ApiState {
                         container_ids.push(replica.container_id.clone());
                     }
 
-                    // TODO: In case of a replica being stopped, 
+                    // TODO: In case of a replica being stopped,
                     // starting the container should be tried.
-                    
+
                     let at_least_one_is_active = replica_infos
                         .iter()
                         .any(|r| r.state == DeploymentStatus::Active);
