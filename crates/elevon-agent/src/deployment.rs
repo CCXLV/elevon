@@ -712,7 +712,7 @@ pub async fn drain_app(
 }
 
 async fn prune_old_releases(
-    _docker: &bollard::Docker,
+    docker: &bollard::Docker,
     db: &mut toasty::Db,
     app_id: Uuid,
     keep_releases: u8,
@@ -720,9 +720,9 @@ async fn prune_old_releases(
     let deployments =
         Deployment::list_by_app_id(db, &app_id, u16::MAX as usize, keep_releases as usize).await?;
 
-    for mut old_dep in deployments {
+    for mut deployment in deployments {
         if matches!(
-            old_dep.status,
+            deployment.status,
             DeploymentStatus::Active
                 | DeploymentStatus::Pending
                 | DeploymentStatus::Pruned
@@ -731,23 +731,19 @@ async fn prune_old_releases(
             continue;
         }
 
-        // if let Some(container_id) = &old_dep.container_id {
-        //     match docker.inspect_container(container_id, None).await {
-        //         Ok(_) => continue,
-        //         Err(bollard::errors::Error::DockerResponseServerError {
-        //             status_code: 404, ..
-        //         }) => {}
-        //         Err(err) => return Err(err.into()),
-        //     }
-        // }
+        let containers = find_containers_by_label(docker, &deployment.id.to_string()).await?;
+        if !containers.is_empty() {
+            continue;
+        }
 
-        let dir = AgentPath::AppDeploymentDir(app_id.to_string(), old_dep.id.to_string()).resolve();
+        let dir =
+            AgentPath::AppDeploymentDir(app_id.to_string(), deployment.id.to_string()).resolve();
         if dir.exists() {
-            let options = AppEnvOptions::app(app_id.to_string(), old_dep.id.to_string());
+            let options = AppEnvOptions::app(app_id.to_string(), deployment.id.to_string());
             remove_app_files(options).context("Failed to remove app files")?;
         }
 
-        old_dep
+        deployment
             .update()
             .status(DeploymentStatus::Pruned)
             .exec(db)
